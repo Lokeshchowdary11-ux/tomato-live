@@ -1,0 +1,6 @@
+{
+  "name": "Tomato Live",
+  "description": "Intelligent food delivery and real-time dispatch platform with PostgreSQL, Redis GEO, BullMQ workers, HMAC-secured payment webhooks, SSE live tracking, and Gemini AI support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

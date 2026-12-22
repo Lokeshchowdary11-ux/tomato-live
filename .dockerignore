@@ -1,0 +1,14 @@
+node_modules
+dist
+build
+coverage
+.git
+.github
+.neon
+.env
+.env.*
+!.env.example
+*.log
+*.pem
+*.key
+.DS_Store
