@@ -73,12 +73,28 @@ model User {
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
 
-  customer     Customer?
-  restaurant   Restaurant?
-  rider        Rider?
-  transitions  OrderStatusHistory[]
+  customer           Customer?
+  restaurant         Restaurant?
+  rider              Rider?
+  transitions        OrderStatusHistory[]
+  passwordResetCodes PasswordResetCode[]
 
   @@index([role])
+}
+
+model PasswordResetCode {
+  id        String    @id @default(uuid())
+  userId    String
+  codeHash  String
+  expiresAt DateTime
+  attempts  Int       @default(0)
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
 }
 
 model Customer {

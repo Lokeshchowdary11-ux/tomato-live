@@ -85,6 +85,10 @@ Services started by `docker-compose.yml`:
 | `AVERAGE_RIDER_SPEED_KMH` | Haversine ETA riding speed fallback | `25` |
 | `WEBHOOK_TOLERANCE_SECONDS` | Max HMAC webhook timestamp skew | `300` |
 | `CORS_ORIGIN` | Allowed CORS origin | `http://localhost:3000` |
+| `RESEND_API_KEY` | Resend API key for password reset verification emails | optional |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | SMTP server credentials for password reset emails (alternative to Resend) | optional |
+| `MAIL_FROM` | Sender address for password reset emails | `Tomato Live <no-reply@tomatolive.local>` |
+| `RESET_CODE_TTL_MINUTES` | Expiry window for 6-digit password reset codes | `10` |
 
 ## Monetary Units
 

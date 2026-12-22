@@ -24,6 +24,21 @@ export const loginSchema = z.object({
   password: z.string().min(1).max(128),
 });
 
+export const forgotPasswordSchema = z.object({
+  email: z.string().trim().email().max(255),
+});
+
+export const verifyResetCodeSchema = z.object({
+  email: z.string().trim().email().max(255),
+  code: z.string().trim().regex(/^\d{6}$/, 'Verification code must be 6 digits'),
+});
+
+export const resetPasswordSchema = z.object({
+  email: z.string().trim().email().max(255),
+  code: z.string().trim().regex(/^\d{6}$/, 'Verification code must be 6 digits'),
+  newPassword: z.string().min(8, 'Password must be at least 8 characters').max(128),
+});
+
 export const orderItemInputSchema = z.object({
   menu_item_id: z.string().min(1).optional(),
   menuItemId: z.string().min(1).optional(),

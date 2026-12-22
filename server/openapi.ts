@@ -75,6 +75,39 @@ export const openApiSpec = {
         responses: { '200': { description: 'Authenticated' }, '401': { description: 'Invalid credentials' } },
       },
     },
+    '/api/auth/forgot-password': {
+      post: {
+        tags: ['Auth'],
+        summary: 'Request a 6-digit password reset verification code sent by email',
+        responses: {
+          '200': { description: 'Generic confirmation returned to prevent account enumeration' },
+          '429': { description: 'Rate limit or 30s resend cooldown active' },
+          '503': { description: 'Server email delivery (RESEND_API_KEY or SMTP_*) is not configured' },
+        },
+      },
+    },
+    '/api/auth/verify-reset-code': {
+      post: {
+        tags: ['Auth'],
+        summary: 'Verify a 6-digit email password reset code',
+        responses: {
+          '200': { description: 'Verification code is valid' },
+          '400': { description: 'Invalid or expired code' },
+          '429': { description: 'Too many failed attempts' },
+        },
+      },
+    },
+    '/api/auth/reset-password': {
+      post: {
+        tags: ['Auth'],
+        summary: 'Reset account password using a valid 6-digit email verification code',
+        responses: {
+          '200': { description: 'Password updated and code invalidated' },
+          '400': { description: 'Invalid or expired code' },
+          '429': { description: 'Too many failed attempts' },
+        },
+      },
+    },
     '/api/orders': {
       post: {
         tags: ['Orders'],

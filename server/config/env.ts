@@ -91,4 +91,12 @@ export const env = {
   WEBHOOK_TOLERANCE_SECONDS: Number(process.env.WEBHOOK_TOLERANCE_SECONDS || 300),
   CORS_ORIGIN: process.env.CORS_ORIGIN || '',
   ADMIN_BOOTSTRAP_KEY: process.env.ADMIN_BOOTSTRAP_KEY || '',
+  RESEND_API_KEY: (process.env.RESEND_API_KEY || '').trim(),
+  SMTP_HOST: (process.env.SMTP_HOST || '').trim(),
+  SMTP_PORT: Number(process.env.SMTP_PORT || 587),
+  SMTP_SECURE: String(process.env.SMTP_SECURE || 'false').toLowerCase() === 'true',
+  SMTP_USER: (process.env.SMTP_USER || '').trim(),
+  SMTP_PASS: process.env.SMTP_PASS || '',
+  MAIL_FROM: (process.env.MAIL_FROM || 'Tomato Live <no-reply@tomatolive.local>').trim(),
+  RESET_CODE_TTL_MINUTES: Math.max(1, Math.min(60, Number(process.env.RESET_CODE_TTL_MINUTES || 10))),
 } as const;
