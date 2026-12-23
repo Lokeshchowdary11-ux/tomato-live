@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Moon, Sun, LogOut } from 'lucide-react';
+import { Analytics } from '@vercel/analytics/react';
 import { fetchReadiness, type AuthUser, type ReadinessState } from './lib/api.ts';
 import type { UserRole } from './shared/types.ts';
 import { LandingPage } from './components/LandingPage.tsx';
@@ -201,6 +202,8 @@ export default function App() {
         toasts={toasts}
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
+
+      <Analytics />
     </div>
   );
 }
