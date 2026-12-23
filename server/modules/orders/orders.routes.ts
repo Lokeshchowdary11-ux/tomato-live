@@ -6,7 +6,7 @@ import { AppError, asyncHandler } from '../../lib/errors.ts';
 import { authenticate, requireRoles, type AuthenticatedRequest } from '../../middleware/auth.ts';
 import { createRateLimiter } from '../../middleware/rateLimit.ts';
 import { createOrderSchema, updateOrderStatusSchema } from '../../../src/shared/validation.ts';
-import { canTransitionOrder, calculateDeliveryEta } from '../../../src/shared/types.ts';
+import { calculateDeliveryEta } from '../../../src/shared/types.ts';
 import { publishTrackingEvent } from '../../lib/redis.ts';
 import { triggerImmediateDispatchFromOutbox } from '../dispatch/dispatch.queue.ts';
 import { metrics } from '../../lib/metrics.ts';
@@ -193,31 +193,59 @@ ordersRouter.post(
       throw new AppError(422, 'RESTAURANT_ID_REQUIRED', 'restaurant_id is required');
     }
 
-    const [customer, restaurant, existingKey] = await Promise.all([
-      prisma.customer.findUnique({ where: { id: customerId } }),
-      prisma.restaurant.findUnique({
-        where: { id: restaurantId },
-        include: { menuItems: true },
-      }),
-      prisma.orderIdempotencyKey.findUnique({
-        where: { customerId_key: { customerId, key: idempotencyKey } },
-        include: {
-          order: {
-            include: {
-              restaurant: { select: { name: true } },
-              items: true,
-              assignment: true,
-            },
-          },
-        },
-      }),
-    ]);
-    if (!customer) {
+    // Single-RTT preflight lookup (customer + restaurant + existing idempotency key + menu items)
+    const preflightRows = await prisma.$queryRaw<
+      Array<{
+        customer_exists: boolean;
+        cust_lat: number | null;
+        cust_lng: number | null;
+        cust_address: string | null;
+        rest_exists: boolean;
+        rest_name: string | null;
+        menu_items: Array<{ id: string; name: string; price: string }> | null;
+        existing_order_id: string | null;
+        existing_payload_hash: string | null;
+      }>
+    >`
+      SELECT
+        (c."id" IS NOT NULL) AS "customer_exists",
+        c."lat" AS "cust_lat",
+        c."lng" AS "cust_lng",
+        c."address" AS "cust_address",
+        (r."id" IS NOT NULL) AS "rest_exists",
+        r."name" AS "rest_name",
+        COALESCE(
+          (
+            SELECT jsonb_agg(jsonb_build_object('id', m."id", 'name', m."name", 'price', m."price"::text))
+            FROM "MenuItem" m
+            WHERE m."restaurantId" = ${restaurantId}
+          ),
+          '[]'::jsonb
+        ) AS "menu_items",
+        ik."orderId" AS "existing_order_id",
+        ik."payloadHash" AS "existing_payload_hash"
+      FROM (SELECT 1) AS _one
+      LEFT JOIN "Customer" c ON c."id" = ${customerId}
+      LEFT JOIN "Restaurant" r ON r."id" = ${restaurantId}
+      LEFT JOIN "OrderIdempotencyKey" ik
+        ON ik."customerId" = ${customerId} AND ik."key" = ${idempotencyKey}
+    `;
+    const preflight = preflightRows[0];
+    if (!preflight?.customer_exists) {
       throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Customer profile not found');
     }
-    if (!restaurant) {
+    if (!preflight.rest_exists || !preflight.rest_name) {
       throw new AppError(404, 'RESTAURANT_NOT_FOUND', `Restaurant ${restaurantId} not found`);
     }
+    const customer = {
+      lat: preflight.cust_lat ?? 16.3067,
+      lng: preflight.cust_lng ?? 80.4365,
+      address: preflight.cust_address,
+    };
+    const restaurant = {
+      name: preflight.rest_name,
+      menuItems: preflight.menu_items ?? [],
+    };
 
     const deliveryLat =
       parsed.delivery_location?.lat ??
@@ -304,16 +332,26 @@ ordersRouter.post(
       .update(JSON.stringify(canonicalPayload))
       .digest('hex');
 
-    if (existingKey) {
-      if (existingKey.payloadHash !== payloadHash) {
+    if (preflight.existing_order_id) {
+      if (preflight.existing_payload_hash !== payloadHash) {
         throw new AppError(
           409,
           'IDEMPOTENCY_CONFLICT',
           'Idempotency-Key was already used with a different request payload'
         );
       }
-      res.status(200).json(serializeOrder(existingKey.order));
-      return;
+      const existingOrder = await prisma.order.findUnique({
+        where: { id: preflight.existing_order_id },
+        include: {
+          restaurant: { select: { name: true } },
+          items: true,
+          assignment: true,
+        },
+      });
+      if (existingOrder) {
+        res.status(200).json(serializeOrder(existingOrder));
+        return;
+      }
     }
 
     const fetchExistingOnRace = async () => {
@@ -432,7 +470,7 @@ ordersRouter.post(
     };
 
     metrics.inc('orders_created_total');
-    await publishTrackingEvent(createdOrder.id, 'status', {
+    void publishTrackingEvent(createdOrder.id, 'status', {
       order_id: createdOrder.id,
       status: createdOrder.status,
       rider_id: null,
@@ -514,7 +552,7 @@ ordersRouter.get(
 );
 
 /**
- * POST /api/orders/:id/status - Strict state machine + transactional outbox + exactly-once capacity release
+ * POST /api/orders/:id/status - Single-RTT atomic state machine + transactional outbox + exactly-once capacity release
  */
 ordersRouter.post(
   '/:id/status',
@@ -524,223 +562,390 @@ ordersRouter.post(
     const targetStatus = parsed.status as OrderStatus;
     const orderId = req.params.id;
     const user = req.user!;
+    const now = new Date();
+    const historyId = crypto.randomUUID();
+    const outboxEventId = targetStatus === 'READY' ? crypto.randomUUID() : null;
+    const reasonText =
+      parsed.reason ||
+      (targetStatus === 'CANCELLED' ? `Cancelled by ${user.role}` : `Transitioned to ${targetStatus}`);
 
-    const txResult = await prisma.$transaction(async (tx) => {
-      // Lock order row in deterministic order (order -> rider) to prevent deadlocks and races
-      const lockedOrders = await tx.$queryRaw<
-        Array<{
-          id: string;
-          status: OrderStatus;
-          paymentStatus: string;
-          customerId: string;
-          restaurantId: string;
-          capacityReleasedAt: Date | null;
-        }>
-      >`SELECT "id", "status", "paymentStatus", "customerId", "restaurantId", "capacityReleasedAt" FROM "Order" WHERE "id" = ${orderId} FOR UPDATE`;
+    // Allowed predecessor statuses strictly mirroring canTransitionOrder()
+    const allowedFromStatuses: OrderStatus[] =
+      targetStatus === 'ACCEPTED'
+        ? ['PLACED']
+        : targetStatus === 'READY'
+          ? ['ACCEPTED']
+          : targetStatus === 'PICKED_UP'
+            ? ['READY']
+            : targetStatus === 'DELIVERED'
+              ? ['PICKED_UP']
+              : targetStatus === 'CANCELLED'
+                ? ['PLACED', 'ACCEPTED', 'READY']
+                : [];
 
-      if (lockedOrders.length === 0) {
-        throw new AppError(404, 'ORDER_NOT_FOUND', `Order ${orderId} not found`);
-      }
-      const orderRow = lockedOrders[0];
+    const roleIsAdmin = user.role === 'ADMIN';
+    const roleIsRestaurant = user.role === 'RESTAURANT';
+    const roleIsCustomer = user.role === 'CUSTOMER';
+    const roleIsRider = user.role === 'RIDER';
+    const userRestId = user.restaurantId ?? '';
+    const userCustId = user.customerId ?? '';
+    const userRiderId = user.riderId ?? '';
 
-      const assignment = await tx.riderAssignment.findUnique({ where: { orderId } });
+    const needsRelease = targetStatus === 'DELIVERED' || targetStatus === 'CANCELLED';
 
-      // Authorization by target transition and resource ownership
-      if (targetStatus === 'ACCEPTED' || targetStatus === 'READY') {
-        if (
-          user.role !== 'ADMIN' &&
-          !(user.role === 'RESTAURANT' && user.restaurantId === orderRow.restaurantId)
-        ) {
-          throw new AppError(
-            403,
-            'FORBIDDEN',
-            `Only the associated restaurant can mark an order ${targetStatus}`
-          );
-        }
-      } else if (targetStatus === 'PICKED_UP' || targetStatus === 'DELIVERED') {
-        if (
-          user.role !== 'ADMIN' &&
-          !(user.role === 'RIDER' && assignment && assignment.riderId === user.riderId)
-        ) {
-          throw new AppError(
-            403,
-            'FORBIDDEN',
-            `Only the assigned rider can mark an order ${targetStatus}`
-          );
-        }
-      } else if (targetStatus === 'CANCELLED') {
-        const isCustomerCancel = user.role === 'CUSTOMER' && user.customerId === orderRow.customerId;
-        const isRestaurantCancel = user.role === 'RESTAURANT' && user.restaurantId === orderRow.restaurantId;
-        const isAdminCancel = user.role === 'ADMIN';
-        if (!isCustomerCancel && !isRestaurantCancel && !isAdminCancel) {
-          throw new AppError(403, 'FORBIDDEN', 'You are not authorized to cancel this order');
-        }
-        if (isCustomerCancel && orderRow.status !== 'PLACED') {
-          throw new AppError(
-            409,
-            'CANCELLATION_NOT_ALLOWED',
-            'Customers can only cancel orders before restaurant acceptance'
-          );
-        }
-      }
+    // Single-RTT atomic PostgreSQL CTE (no BEGIN/COMMIT RTTs on the happy path):
+    // Locks Order FOR UPDATE -> checks RiderAssignment -> validates role/ownership/transition/payment/assignment ->
+    // optionally locks Rider & releases capacity exactly once -> cancels pending offers on CANCELLED ->
+    // updates Order -> inserts OrderStatusHistory -> inserts OutboxEvent on READY.
+    const rows = await prisma.$queryRaw<
+      Array<{
+        outcome: string;
+        order_id: string | null;
+        order_status: OrderStatus | null;
+        order_total: string | null;
+        order_payment_status: string | null;
+        customer_id: string | null;
+        restaurant_id: string | null;
+        restaurant_name: string | null;
+        restaurant_lat: number | null;
+        restaurant_lng: number | null;
+        delivery_lat: number | null;
+        delivery_lng: number | null;
+        delivery_address: string | null;
+        notes: string | null;
+        cancellation_reason: string | null;
+        placed_at: Date | null;
+        accepted_at: Date | null;
+        ready_at: Date | null;
+        picked_up_at: Date | null;
+        delivered_at: Date | null;
+        cancelled_at: Date | null;
+        assign_id: string | null;
+        assign_rider_id: string | null;
+        assign_assigned_at: Date | null;
+        assign_released_at: Date | null;
+        assign_dist_km: number | null;
+        rider_name: string | null;
+        rider_lat: number | null;
+        rider_lng: number | null;
+        rider_last_seen: Date | null;
+        rider_online: boolean | null;
+        outbox_id: string | null;
+      }>
+    >`
+      WITH locked_order AS (
+        SELECT
+          o."id",
+          o."status",
+          o."paymentStatus",
+          o."customerId",
+          o."restaurantId",
+          o."capacityReleasedAt",
+          o."total",
+          o."deliveryLat",
+          o."deliveryLng",
+          o."deliveryAddress",
+          o."notes",
+          o."cancellationReason",
+          o."placedAt",
+          o."acceptedAt",
+          o."readyAt",
+          o."pickedUpAt",
+          o."deliveredAt",
+          o."cancelledAt"
+        FROM "Order" o
+        WHERE o."id" = ${orderId}
+        FOR UPDATE OF o
+      ),
+      assign_info AS (
+        SELECT
+          ra."id",
+          ra."riderId",
+          ra."assignedAt",
+          ra."releasedAt",
+          ra."distanceToPickupKm"
+        FROM "RiderAssignment" ra
+        JOIN locked_order lo ON lo."id" = ra."orderId"
+        LIMIT 1
+      ),
+      checks AS (
+        SELECT
+          lo."id",
+          lo."status" AS "from_status",
+          lo."paymentStatus",
+          lo."capacityReleasedAt",
+          lo."customerId",
+          lo."restaurantId",
+          (
+            (${targetStatus}::text IN ('ACCEPTED', 'READY') AND (${roleIsAdmin} OR (${roleIsRestaurant} AND lo."restaurantId" = ${userRestId}))) OR
+            (${targetStatus}::text IN ('PICKED_UP', 'DELIVERED') AND (${roleIsAdmin} OR (${roleIsRider} AND EXISTS (SELECT 1 FROM assign_info ai WHERE ai."riderId" = ${userRiderId})))) OR
+            (${targetStatus}::text = 'CANCELLED' AND (${roleIsAdmin} OR (${roleIsRestaurant} AND lo."restaurantId" = ${userRestId}) OR (${roleIsCustomer} AND lo."customerId" = ${userCustId})))
+          ) AS "auth_ok",
+          (NOT (${targetStatus}::text = 'CANCELLED' AND ${roleIsCustomer} AND lo."status" <> 'PLACED'::"OrderStatus")) AS "cancel_ok",
+          (lo."status" = ANY(${allowedFromStatuses}::"OrderStatus"[])) AS "transition_ok",
+          (NOT (${targetStatus}::text = 'ACCEPTED' AND lo."paymentStatus" <> 'SUCCEEDED'::"PaymentStatus")) AS "payment_ok",
+          (NOT (${targetStatus}::text = 'PICKED_UP' AND NOT EXISTS (SELECT 1 FROM assign_info))) AS "assignment_ok"
+        FROM locked_order lo
+      ),
+      locked_rider AS (
+        SELECT r."id"
+        FROM "Rider" r
+        JOIN assign_info ai ON ai."riderId" = r."id"
+        JOIN checks c ON c."id" = ${orderId}
+        WHERE ${needsRelease}
+          AND c."capacityReleasedAt" IS NULL
+          AND c."auth_ok" AND c."cancel_ok" AND c."transition_ok" AND c."payment_ok" AND c."assignment_ok"
+        FOR UPDATE OF r
+      ),
+      released_assign AS (
+        UPDATE "RiderAssignment" ra
+        SET "releasedAt" = ${now}
+        FROM locked_rider lr
+        WHERE ra."orderId" = ${orderId}
+          AND ra."riderId" = lr."id"
+          AND ra."releasedAt" IS NULL
+        RETURNING ra."id", ra."riderId"
+      ),
+      dec_rider AS (
+        UPDATE "Rider" r
+        SET "activeOrdersCount" = GREATEST(0, r."activeOrdersCount" - 1),
+            "updatedAt" = ${now}
+        FROM released_assign rel
+        WHERE r."id" = rel."riderId"
+        RETURNING r."id"
+      ),
+      cancel_offers AS (
+        UPDATE "RiderOffer" ro
+        SET "status" = 'CANCELLED'::"OfferStatus",
+            "respondedAt" = ${now}
+        FROM checks c
+        WHERE ${targetStatus}::text = 'CANCELLED'
+          AND ro."orderId" = c."id"
+          AND ro."status" = 'PENDING'::"OfferStatus"
+          AND c."auth_ok" AND c."cancel_ok" AND c."transition_ok" AND c."payment_ok" AND c."assignment_ok"
+        RETURNING ro."id"
+      ),
+      upd_order AS (
+        UPDATE "Order" o
+        SET
+          "status" = ${targetStatus}::"OrderStatus",
+          "acceptedAt" = CASE WHEN ${targetStatus}::text = 'ACCEPTED' THEN ${now} ELSE o."acceptedAt" END,
+          "readyAt" = CASE WHEN ${targetStatus}::text = 'READY' THEN ${now} ELSE o."readyAt" END,
+          "pickedUpAt" = CASE WHEN ${targetStatus}::text = 'PICKED_UP' THEN ${now} ELSE o."pickedUpAt" END,
+          "deliveredAt" = CASE WHEN ${targetStatus}::text = 'DELIVERED' THEN ${now} ELSE o."deliveredAt" END,
+          "cancelledAt" = CASE WHEN ${targetStatus}::text = 'CANCELLED' THEN ${now} ELSE o."cancelledAt" END,
+          "cancellationReason" = CASE WHEN ${targetStatus}::text = 'CANCELLED' THEN ${reasonText} ELSE o."cancellationReason" END,
+          "capacityReleasedAt" = CASE WHEN EXISTS (SELECT 1 FROM released_assign) THEN ${now} ELSE o."capacityReleasedAt" END,
+          "updatedAt" = ${now}
+        FROM checks c
+        WHERE o."id" = c."id"
+          AND c."auth_ok" AND c."cancel_ok" AND c."transition_ok" AND c."payment_ok" AND c."assignment_ok"
+          AND (SELECT COUNT(*) FROM dec_rider) >= 0
+          AND (SELECT COUNT(*) FROM cancel_offers) >= 0
+        RETURNING o.*
+      ),
+      ins_history AS (
+        INSERT INTO "OrderStatusHistory" (
+          "id", "orderId", "fromStatus", "toStatus", "actorUserId", "actorRole", "reason", "createdAt"
+        )
+        SELECT
+          ${historyId}, u."id", c."from_status", ${targetStatus}::"OrderStatus",
+          ${user.sub}, ${user.role}::"UserRole", ${reasonText}, ${now}
+        FROM upd_order u
+        JOIN checks c ON c."id" = u."id"
+        RETURNING "id"
+      ),
+      ins_outbox AS (
+        INSERT INTO "OutboxEvent" (
+          "id", "orderId", "aggregate", "eventType", "payload", "status", "attempts", "createdAt"
+        )
+        SELECT
+          ${outboxEventId}, u."id", 'ORDER', 'ORDER_READY_FOR_DISPATCH',
+          jsonb_build_object('orderId', u."id", 'restaurantId', u."restaurantId", 'readyAt', ${now.toISOString()}),
+          'PENDING'::"OutboxStatus", 0, ${now}
+        FROM upd_order u
+        WHERE ${outboxEventId !== null}
+        RETURNING "id"
+      )
+      SELECT
+        CASE
+          WHEN NOT EXISTS (SELECT 1 FROM locked_order) THEN 'ORDER_NOT_FOUND'
+          WHEN EXISTS (SELECT 1 FROM checks WHERE NOT "auth_ok") THEN 'FORBIDDEN'
+          WHEN EXISTS (SELECT 1 FROM checks WHERE NOT "cancel_ok") THEN 'CANCELLATION_NOT_ALLOWED'
+          WHEN EXISTS (SELECT 1 FROM checks WHERE NOT "transition_ok") THEN 'INVALID_TRANSITION'
+          WHEN EXISTS (SELECT 1 FROM checks WHERE NOT "payment_ok") THEN 'PAYMENT_REQUIRED'
+          WHEN EXISTS (SELECT 1 FROM checks WHERE NOT "assignment_ok") THEN 'RIDER_NOT_ASSIGNED'
+          ELSE 'UPDATED'
+        END AS "outcome",
+        u."id" AS "order_id",
+        u."status" AS "order_status",
+        u."total"::text AS "order_total",
+        u."paymentStatus"::text AS "order_payment_status",
+        u."customerId" AS "customer_id",
+        u."restaurantId" AS "restaurant_id",
+        rest."name" AS "restaurant_name",
+        rest."lat" AS "restaurant_lat",
+        rest."lng" AS "restaurant_lng",
+        u."deliveryLat" AS "delivery_lat",
+        u."deliveryLng" AS "delivery_lng",
+        u."deliveryAddress" AS "delivery_address",
+        u."notes" AS "notes",
+        u."cancellationReason" AS "cancellation_reason",
+        u."placedAt" AS "placed_at",
+        u."acceptedAt" AS "accepted_at",
+        u."readyAt" AS "ready_at",
+        u."pickedUpAt" AS "picked_up_at",
+        u."deliveredAt" AS "delivered_at",
+        u."cancelledAt" AS "cancelled_at",
+        ai."id" AS "assign_id",
+        ai."riderId" AS "assign_rider_id",
+        ai."assignedAt" AS "assign_assigned_at",
+        CASE WHEN EXISTS (SELECT 1 FROM released_assign) THEN ${now} ELSE ai."releasedAt" END AS "assign_released_at",
+        ai."distanceToPickupKm" AS "assign_dist_km",
+        ru."name" AS "rider_name",
+        rr."lastLat" AS "rider_lat",
+        rr."lastLng" AS "rider_lng",
+        rr."lastSeenAt" AS "rider_last_seen",
+        rr."isOnline" AS "rider_online",
+        (SELECT "id" FROM ins_outbox) AS "outbox_id"
+      FROM (SELECT 1) AS _one
+      LEFT JOIN upd_order u ON true
+      LEFT JOIN "Restaurant" rest ON rest."id" = u."restaurantId"
+      LEFT JOIN assign_info ai ON u."id" IS NOT NULL
+      LEFT JOIN "Rider" rr ON rr."id" = ai."riderId"
+      LEFT JOIN "User" ru ON ru."id" = rr."userId"
+    `;
 
-      // Strict transition validation
-      if (!canTransitionOrder(orderRow.status, targetStatus)) {
-        throw new AppError(
-          409,
-          'INVALID_TRANSITION',
-          `Cannot transition order from ${orderRow.status} to ${targetStatus}`
-        );
-      }
-
-      // Gate ACCEPTED behind successful payment verification
-      if (targetStatus === 'ACCEPTED' && orderRow.paymentStatus !== 'SUCCEEDED') {
-        throw new AppError(
-          409,
-          'PAYMENT_REQUIRED',
-          'Order cannot be accepted before payment succeeds'
-        );
-      }
-
-      // PICKED_UP requires an active rider assignment
-      if (targetStatus === 'PICKED_UP' && !assignment) {
-        throw new AppError(
-          409,
-          'RIDER_NOT_ASSIGNED',
-          'Order cannot be marked PICKED_UP before a rider is assigned'
-        );
-      }
-
-      const now = new Date();
-      const updateData: Prisma.OrderUpdateInput = {
-        status: targetStatus,
-      };
-      if (targetStatus === 'ACCEPTED') updateData.acceptedAt = now;
-      if (targetStatus === 'READY') updateData.readyAt = now;
-      if (targetStatus === 'PICKED_UP') updateData.pickedUpAt = now;
-      if (targetStatus === 'DELIVERED') updateData.deliveredAt = now;
-      if (targetStatus === 'CANCELLED') {
-        updateData.cancelledAt = now;
-        updateData.cancellationReason = parsed.reason || `Cancelled by ${user.role}`;
-      }
-
-      let releasedCapacity = false;
-      // Exactly-once rider capacity release on DELIVERED or CANCELLED
-      if (
-        (targetStatus === 'DELIVERED' || targetStatus === 'CANCELLED') &&
-        assignment &&
-        !orderRow.capacityReleasedAt
-      ) {
-        await tx.$queryRaw`SELECT "id" FROM "Rider" WHERE "id" = ${assignment.riderId} FOR UPDATE`;
-        const updatedRelease = await tx.riderAssignment.updateMany({
-          where: { id: assignment.id, releasedAt: null },
-          data: { releasedAt: now },
-        });
-        if (updatedRelease.count > 0) {
-          await tx.$executeRaw`
-            UPDATE "Rider"
-            SET "activeOrdersCount" = GREATEST(0, "activeOrdersCount" - 1),
-                "updatedAt" = NOW()
-            WHERE "id" = ${assignment.riderId}
-          `;
-          updateData.capacityReleasedAt = now;
-          releasedCapacity = true;
-        }
-      }
-
-      // Invalidate any pending offers when cancelled
-      if (targetStatus === 'CANCELLED') {
-        await tx.riderOffer.updateMany({
-          where: { orderId, status: 'PENDING' },
-          data: { status: 'CANCELLED', respondedAt: now },
-        });
-      }
-
-      const outboxEventId = targetStatus === 'READY' ? crypto.randomUUID() : null;
-      const updatedOrder = await tx.order.update({
-        where: { id: orderId },
-        data: {
-          ...updateData,
-          history: {
-            create: {
-              fromStatus: orderRow.status,
-              toStatus: targetStatus,
-              actorUserId: user.sub,
-              actorRole: user.role,
-              reason: parsed.reason || `Transitioned to ${targetStatus}`,
-            },
-          },
-          ...(outboxEventId
-            ? {
-                outboxEvents: {
-                  create: {
-                    id: outboxEventId,
-                    aggregate: 'ORDER',
-                    eventType: 'ORDER_READY_FOR_DISPATCH',
-                    payload: {
-                      orderId,
-                      restaurantId: orderRow.restaurantId,
-                      readyAt: now.toISOString(),
-                    },
-                    status: 'PENDING',
-                  },
-                },
-              }
-            : {}),
-        },
-        include: {
-          restaurant: { select: { name: true, lat: true, lng: true } },
-          items: true,
-          assignment: {
-            include: {
-              rider: { include: { user: { select: { name: true } } } },
-            },
-          },
-        },
-      });
-
-      return { updatedOrder, releasedCapacity, outboxEventId };
-    }, { maxWait: 15000, timeout: 30000 });
+    const row = rows[0];
+    if (row.outcome === 'ORDER_NOT_FOUND') {
+      throw new AppError(404, 'ORDER_NOT_FOUND', `Order ${orderId} not found`);
+    }
+    if (row.outcome === 'FORBIDDEN') {
+      const msg =
+        targetStatus === 'ACCEPTED' || targetStatus === 'READY'
+          ? `Only the associated restaurant can mark an order ${targetStatus}`
+          : targetStatus === 'PICKED_UP' || targetStatus === 'DELIVERED'
+            ? `Only the assigned rider can mark an order ${targetStatus}`
+            : 'You are not authorized to cancel this order';
+      throw new AppError(403, 'FORBIDDEN', msg);
+    }
+    if (row.outcome === 'CANCELLATION_NOT_ALLOWED') {
+      throw new AppError(
+        409,
+        'CANCELLATION_NOT_ALLOWED',
+        'Customers can only cancel orders before restaurant acceptance'
+      );
+    }
+    if (row.outcome === 'INVALID_TRANSITION') {
+      throw new AppError(
+        409,
+        'INVALID_TRANSITION',
+        `Cannot transition order to ${targetStatus}`
+      );
+    }
+    if (row.outcome === 'PAYMENT_REQUIRED') {
+      throw new AppError(
+        409,
+        'PAYMENT_REQUIRED',
+        'Order cannot be accepted before payment succeeds'
+      );
+    }
+    if (row.outcome === 'RIDER_NOT_ASSIGNED') {
+      throw new AppError(
+        409,
+        'RIDER_NOT_ASSIGNED',
+        'Order cannot be marked PICKED_UP before a rider is assigned'
+      );
+    }
 
     // Trigger immediate non-blocking dispatch after committing READY + OutboxEvent
-    if (txResult.outboxEventId) {
-      const evtId = txResult.outboxEventId;
+    if (row.outbox_id) {
+      const evtId = row.outbox_id;
       setImmediate(() => {
         triggerImmediateDispatchFromOutbox(orderId, evtId).catch(() => {});
       });
     }
 
-    const updated = txResult.updatedOrder;
-    const assignedRiderId = updated.assignment?.riderId ?? null;
-    const riderLocation = await getFreshRiderLocation(
-      assignedRiderId,
-      updated.assignment?.rider ?? null
+    const assignedRiderId = row.assign_rider_id ?? null;
+
+    // Publish SSE tracking event asynchronously so the HTTP response returns immediately after DB commit
+    setImmediate(() => {
+      void (async () => {
+        const riderLocation = await getFreshRiderLocation(
+          assignedRiderId,
+          assignedRiderId
+            ? {
+                lastLat: row.rider_lat,
+                lastLng: row.rider_lng,
+                lastSeenAt: row.rider_last_seen,
+                isOnline: row.rider_online ?? false,
+              }
+            : null
+        );
+        const eta = calculateDeliveryEta({
+          status: row.order_status!,
+          riderLat: riderLocation.lat,
+          riderLng: riderLocation.lng,
+          restaurantLat: row.restaurant_lat ?? null,
+          restaurantLng: row.restaurant_lng ?? null,
+          deliveryLat: row.delivery_lat!,
+          deliveryLng: row.delivery_lng!,
+          averageSpeedKmh: env.AVERAGE_RIDER_SPEED_KMH,
+        });
+
+        await publishTrackingEvent(orderId, 'status', {
+          order_id: orderId,
+          status: row.order_status!,
+          rider_id: assignedRiderId,
+          rider_name: row.rider_name ?? null,
+          rider_online: assignedRiderId ? riderLocation.isOnline : null,
+          last_seen_at: assignedRiderId ? riderLocation.lastSeenAt : null,
+          lat: riderLocation.lat,
+          lng: riderLocation.lng,
+          eta_seconds: eta.etaSeconds,
+          distance_remaining_km: eta.distanceRemainingKm,
+          updated_at: new Date().toISOString(),
+        });
+      })();
+    });
+
+    res.json(
+      serializeOrder({
+        id: row.order_id!,
+        status: row.order_status!,
+        total: row.order_total!,
+        paymentStatus: row.order_payment_status!,
+        customerId: row.customer_id!,
+        restaurantId: row.restaurant_id!,
+        restaurant: row.restaurant_name
+          ? { name: row.restaurant_name, lat: row.restaurant_lat ?? undefined, lng: row.restaurant_lng ?? undefined }
+          : null,
+        deliveryLat: row.delivery_lat!,
+        deliveryLng: row.delivery_lng!,
+        deliveryAddress: row.delivery_address!,
+        notes: row.notes,
+        cancellationReason: row.cancellation_reason,
+        placedAt: row.placed_at!,
+        acceptedAt: row.accepted_at,
+        readyAt: row.ready_at,
+        pickedUpAt: row.picked_up_at,
+        deliveredAt: row.delivered_at,
+        cancelledAt: row.cancelled_at,
+        assignment: row.assign_id
+          ? {
+              id: row.assign_id,
+              riderId: row.assign_rider_id!,
+              assignedAt: row.assign_assigned_at!,
+              releasedAt: row.assign_released_at,
+              distanceToPickupKm: row.assign_dist_km,
+              rider: {
+                user: row.rider_name ? { name: row.rider_name } : null,
+                lastLat: row.rider_lat,
+                lastLng: row.rider_lng,
+              },
+            }
+          : null,
+      })
     );
-    const eta = calculateDeliveryEta({
-      status: updated.status,
-      riderLat: riderLocation.lat,
-      riderLng: riderLocation.lng,
-      restaurantLat: updated.restaurant?.lat ?? null,
-      restaurantLng: updated.restaurant?.lng ?? null,
-      deliveryLat: updated.deliveryLat,
-      deliveryLng: updated.deliveryLng,
-      averageSpeedKmh: env.AVERAGE_RIDER_SPEED_KMH,
-    });
-
-    await publishTrackingEvent(orderId, 'status', {
-      order_id: orderId,
-      status: updated.status,
-      rider_id: assignedRiderId,
-      rider_name: updated.assignment?.rider?.user?.name ?? null,
-      rider_online: assignedRiderId ? riderLocation.isOnline : null,
-      last_seen_at: assignedRiderId ? riderLocation.lastSeenAt : null,
-      lat: riderLocation.lat,
-      lng: riderLocation.lng,
-      eta_seconds: eta.etaSeconds,
-      distance_remaining_km: eta.distanceRemainingKm,
-      updated_at: new Date().toISOString(),
-    });
-
-    res.json(serializeOrder(txResult.updatedOrder));
   })
 );

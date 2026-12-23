@@ -95,3 +95,56 @@ docker compose up --build -d
 | `prisma validate` | PASS | Schema valid with PostgreSQL provider |
 | `bun run test` (Vitest in sandbox subshell without DB/Redis env vars) | PARTIAL/PASS | `1 passed (1)` file: `2 passed \| 1 skipped (3)` (`GET /health` + `GET /openapi.json`, unauthenticated `401` passed; DB/Redis suite skipped when `DATABASE_URL` absent in subshell—runs automatically in CI) |
 | `.github/workflows/ci.yml` | UPDATED | Updated to `oven-sh/setup-bun@v2` + Node 22 + `bun install --frozen-lockfile` (`bun.lock`) with Postgres 16 & Redis 7 services to resolve missing `package-lock.json` and `vite`/`esbuild` peer dependency conflict |
+
+---
+
+## 5. Round 2 Optimization — Single-RTT Atomic CTEs & Live Before/After Benchmark (2026-12-23)
+
+### Optimizations Applied
+1. **Single-RTT Atomic PostgreSQL CTEs** (eliminating interactive `BEGIN`/`COMMIT` and multi-query round trips across every hot path):
+   - `POST /api/orders`: collapsed 3 parallel preflight reads (`Customer`, `Restaurant` + `MenuItem`, `OrderIdempotencyKey`) into **1 single SQL query**, plus existing 1-RTT atomic creation CTE, and made `publishTrackingEvent` non-blocking (`void`).
+   - `POST /api/payments/webhook`: collapsed 6–8 sequential interactive transaction RTTs into **1 single atomic CTE** (replay check, `FOR UPDATE` order lock, amount validation, `PaymentWebhookEvent` insert, `SUCCEEDED → FAILED` downgrade guard, `Order` update, `Payment` upsert), non-blocking `publishTrackingEvent`.
+   - `POST /api/orders/:id/status`: collapsed 7–13 sequential RTTs into **1 single atomic CTE** (`FOR UPDATE` order lock, authorization/ownership checks, strict transition check, payment gate, optional `Rider` lock + exactly-once capacity release, pending-offer cancellation, `OrderStatusHistory` insert, `OutboxEvent` insert on `READY`), non-blocking dispatch trigger and SSE publish.
+   - `POST /api/riders/:id/offers/:offerId/accept`: collapsed 8–10 sequential RTTs into **1 single atomic CTE** preserving deadlock-free lock ordering (`Order → Rider → Offer`), idempotent retries, DB `NOW()` expiration rejection, competing-offer cancellation, and strict `activeOrdersCount < capacity` enforcement, with non-blocking Redis/SSE publish.
+2. **Redis & BullMQ Tuning**:
+   - Raised Prisma `connection_limit` default `50 → 60` (`pool_timeout=60`).
+   - Raised BullMQ worker concurrency: `dispatchWorker` `20 → 50`, `expiryWorker` `15 → 30`.
+   - Replaced `HGETALL` with `HMGET` (`lastSeenMs`, `online`) inside `dispatch.worker.ts`, extended zone surge cache TTL `2s → 5s`, and made `publishTrackingEvent` / `redis.del` non-blocking inside the worker while keeping `enqueueOfferExpiryJob` awaited.
+   - Switched SSE order tracking (`GET /api/orders/:id/track`) to a **shared `PSUBSCRIBE tracking:order:*` multiplexer** (1 subscriber connection across all open SSE tabs instead of 1 per tab) and tightened BullMQ job retention (`removeOnComplete: { count: 200, age: 3600 }`, `removeOnFail: { count: 500, age: 7200 }`) for Redis Cloud 30 MB free-tier safety.
+   - Preserved 30-second offer expiry, 60-second rider offline detection, and 5-second GPS updates.
+
+### Measured Live Benchmark: Published Pre-Optimization vs Optimized Single-RTT CTEs
+Test: 10 concurrent orders (`eval/actors` → `POST /api/orders` → signed HMAC `POST /api/payments/webhook` → `ACCEPTED` → `READY`) against live remote Neon PostgreSQL (`~1.0–1.3s` WAN RTT):
+
+| Metric | Before (`https://tomato-live.ai.studio`) | After (Optimized Dev Server) | Improvement |
+|---|---:|---:|---:|
+| `POST /api/orders` (avg) | `5,198 ms` | **`2,823 ms`** | **1.8× faster** |
+| `POST /api/payments/webhook` (avg) | `4,801 ms` | **`938 ms`** | **5.1× faster** |
+| `POST /api/orders/:id/status` `ACCEPTED` (avg) | `5,225 ms` | **`1,312 ms`** | **4.0× faster** |
+| `POST /api/orders/:id/status` `READY` (avg) | `5,713 ms` | **`1,310 ms`** | **4.4× faster** |
+| Full order pipeline sum (`create+pay+accept+ready`) | `20,937 ms` | **`6,383 ms`** | **3.3× faster** |
+| 10-order concurrent wall time | `26,497 ms` | **`9,092 ms`** | **2.9× faster** |
+| Failed requests | `0` | **`0`** | — |
+| `POST /api/riders/:id/offers/:offerId/accept` (CTE probe) | `~8–10 RTTs` | **`987 ms` (1 RTT)** | **~8× fewer RTTs** |
+
+### Functional Smoke Verification on New CTEs
+All returned exact expected codes and timings against live Neon PostgreSQL:
+- Missing `Idempotency-Key` / idempotent retry (`200`, `true`) / payload conflict (`409 IDEMPOTENCY_CONFLICT`)
+- Unpaid `ACCEPTED` blocked (`409 PAYMENT_REQUIRED`)
+- Signed webhook (`200`, `SUCCEEDED`, `duplicate: false`) and replay (`200`, `duplicate: true`)
+- Role guard (`403 FORBIDDEN` when restaurant tried `DELIVERED`), `READY` (`200`), `CANCELLED` (`200`)
+- Missing order (`404 ORDER_NOT_FOUND`), missing offer (`404 OFFER_NOT_FOUND`)
+- `npm test` (`vitest run`): `1 passed (1)` file, `2 passed | 1 skipped (3)` (DB/Redis assertions skipped in shell without env vars).
+
+### Active Blocker for End-to-End 100-Rider / 300-Order 120s Stress Run
+As of `2026-12-23T14:39:21Z`, **both** local and published (`https://tomato-live.ai.studio/ready?details=1`) still report:
+- `postgres`: `ok: true` (Neon remote RTT `1,325–2,117 ms`)
+- `redis`: **`ok: false`** — `"Redis resource limit exceeded; running in degraded PostgreSQL fallback mode"` (`provider: "upstash"`)
+
+Because `REDIS_URL` has **not yet been updated** from the quota-exhausted Upstash instance to **Redis Cloud** (or self-hosted Redis), BullMQ dispatch, Redis `GEOSEARCH`, and Pub/Sub **cannot execute**, so a full 300-order **dispatch/assignment/delivery** stress run within 120 seconds **could not be executed** and is **NOT** claimed as passed.
+
+**Exact steps to verify the 120-second target:**
+1. Replace `REDIS_URL` in AI Studio Secrets with your **Redis Cloud** URL (`redis://...` or `rediss://...`, eviction policy `noeviction`).
+2. Republish the app and sync GitHub using the inline workspace buttons.
+3. Re-run `API_BASE_URL=https://tomato-live.ai.studio PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test npm run simulate:stress` (note: with ~11 DB RTTs per order instead of ~31, total DB work is `~3,300` queries across `60` pooled connections — verify live whether remote Neon + Redis Cloud clears 120s, or run co-located `docker compose up --build -d` for `<1 ms` PostgreSQL/Redis RTT).
+

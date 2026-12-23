@@ -384,6 +384,13 @@ async function run() {
   }
   console.log(`Total execution time:  ${totalExecutionMs} ms (${(totalExecutionMs / 1000).toFixed(2)}s)`);
   console.log(`Throughput:            ${ordersPerMinute} delivered orders/min`);
+  const targetMet =
+    totalExecutionMs <= 120000 &&
+    ordersDelivered === ordersSubmitted &&
+    duplicateAssignments === 0 &&
+    capacityViolations === 0 &&
+    failedRequests === 0;
+  console.log(`120s target met:       ${targetMet ? 'YES' : 'NO'}`);
   console.log('====================================\n');
 
   if (duplicateAssignments > 0 || capacityViolations > 0) {

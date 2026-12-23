@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import { prisma } from '../../lib/prisma.ts';
 import { AppError, asyncHandler } from '../../lib/errors.ts';
@@ -372,7 +373,7 @@ ridersRouter.get(
 
 /**
  * POST /api/riders/:id/offers/:offerId/accept
- * Fully transactional assignment with consistent SELECT ... FOR UPDATE locking (order -> rider),
+ * Single-RTT atomic assignment with strict lock ordering (Order -> Rider -> Offer),
  * DB clock expiration verification, atomic capacity check & increment, and idempotent retry handling.
  */
 ridersRouter.post(
@@ -387,67 +388,54 @@ ridersRouter.post(
       throw new AppError(403, 'FORBIDDEN', 'You can only accept offers belonging to your account');
     }
 
-    const offerLookup = await prisma.riderOffer.findUnique({
-      where: { id: offerId },
-      select: { id: true, orderId: true, riderId: true },
-    });
-    if (!offerLookup) {
-      throw new AppError(404, 'OFFER_NOT_FOUND', `Offer ${offerId} not found`);
-    }
-    if (offerLookup.riderId !== riderId) {
-      throw new AppError(403, 'FORBIDDEN', 'Offer does not belong to this rider');
-    }
+    const newAssignmentId = crypto.randomUUID();
+    const newAttemptId = crypto.randomUUID();
 
-    const result = await prisma.$transaction(async (tx) => {
-      // Consistent lock ordering: Order -> Rider -> Offer.
-      // Read Order + Restaurant + DB NOW() first (locks Order); check RiderAssignment AFTER lock acquisition
-      // so READ COMMITTED gets a fresh post-lock snapshot if a concurrent accept just committed.
-      const orderRows = await tx.$queryRaw<
-        Array<{
-          id: string;
-          status: string;
-          total: string;
-          restaurantId: string;
-          deliveryLat: number;
-          deliveryLng: number;
-          restaurantLat: number;
-          restaurantLng: number;
-          dbNow: Date;
-        }>
-      >`
+    // Single-RTT atomic CTE (eliminates 8-9 interactive transaction RTTs against remote PostgreSQL):
+    // 1. Lookup offer_ref (orderId, riderId)
+    // 2. Lock Order FOR UPDATE -> Lock Rider FOR UPDATE -> Lock RiderOffer FOR UPDATE (deadlock-free order)
+    // 3. Enforce idempotency, DB NOW() expiry, order READY status, unassigned guard, and activeOrdersCount < capacity
+    // 4. Atomically increment capacity, insert RiderAssignment, accept offer, cancel competing offers, & log attempt
+    const rows = await prisma.$queryRaw<
+      Array<{
+        outcome: string;
+        assignment_id: string | null;
+        order_id: string | null;
+        order_status: string | null;
+        order_total: string | null;
+        delivery_lat: number | null;
+        delivery_lng: number | null;
+        restaurant_lat: number | null;
+        restaurant_lng: number | null;
+        rider_capacity: number | null;
+        rider_online: boolean | null;
+        rider_lat: number | null;
+        rider_lng: number | null;
+        rider_last_seen: Date | null;
+        rider_name: string | null;
+      }>
+    >`
+      WITH offer_ref AS (
+        SELECT "id", "orderId", "riderId"
+        FROM "RiderOffer"
+        WHERE "id" = ${offerId}
+      ),
+      locked_order AS (
         SELECT
           o."id",
           o."status"::text AS "status",
           o."total"::text AS "total",
-          o."restaurantId",
           o."deliveryLat",
           o."deliveryLng",
           rest."lat" AS "restaurantLat",
           rest."lng" AS "restaurantLng",
           NOW() AS "dbNow"
         FROM "Order" o
+        JOIN offer_ref oref ON oref."orderId" = o."id" AND oref."riderId" = ${riderId}
         JOIN "Restaurant" rest ON rest."id" = o."restaurantId"
-        WHERE o."id" = ${offerLookup.orderId}
         FOR UPDATE OF o
-      `;
-      if (orderRows.length === 0) {
-        throw new AppError(404, 'ORDER_NOT_FOUND', 'Associated order no longer exists');
-      }
-      const orderRow = orderRows[0];
-      const dbNow = orderRow.dbNow;
-
-      const riderRows = await tx.$queryRaw<
-        Array<{
-          id: string;
-          capacity: number;
-          activeOrdersCount: number;
-          isOnline: boolean;
-          lastLat: number | null;
-          lastLng: number | null;
-          lastSeenAt: Date | null;
-          riderName: string;
-        }>
-      >`
+      ),
+      locked_rider AS (
         SELECT
           r."id",
           r."capacity",
@@ -458,202 +446,234 @@ ridersRouter.post(
           r."lastSeenAt",
           u."name" AS "riderName"
         FROM "Rider" r
+        JOIN locked_order lo ON true
         JOIN "User" u ON u."id" = r."userId"
         WHERE r."id" = ${riderId}
         FOR UPDATE OF r
-      `;
-      if (riderRows.length === 0) {
-        throw new AppError(404, 'RIDER_NOT_FOUND', `Rider ${riderId} not found`);
-      }
-      const riderRow = riderRows[0];
-
-      const offerRows = await tx.$queryRaw<
-        Array<{
-          id: string;
-          status: string;
-          expiresAt: Date;
-          distanceKm: number | null;
-          batchOrderId: string | null;
-          existingAssignmentId: string | null;
-          existingRiderId: string | null;
-        }>
-      >`
+      ),
+      locked_offer AS (
         SELECT
           ro."id",
+          ro."orderId",
+          ro."riderId",
           ro."status"::text AS "status",
           ro."expiresAt",
           ro."distanceKm",
           ro."batchOrderId",
           ra."id" AS "existingAssignmentId",
-          ra."riderId" AS "existingRiderId"
+          ra."riderId" AS "existingRiderId",
+          lo."dbNow",
+          lo."status" AS "orderStatus",
+          lr."activeOrdersCount",
+          lr."capacity"
         FROM "RiderOffer" ro
+        JOIN locked_order lo ON lo."id" = ro."orderId"
+        JOIN locked_rider lr ON lr."id" = ro."riderId"
         LEFT JOIN "RiderAssignment" ra ON ra."orderId" = ro."orderId"
         WHERE ro."id" = ${offerId}
         FOR UPDATE OF ro
-      `;
-      const offerRow = offerRows[0];
-
-      // Idempotent handling: if this exact offer was already accepted by this rider, return success
-      if (
-        offerRow.status === 'ACCEPTED' &&
-        offerRow.existingAssignmentId &&
-        offerRow.existingRiderId === riderId
-      ) {
-        return {
-          idempotent: true as const,
-          assignmentId: offerRow.existingAssignmentId,
-          order: orderRow,
-          rider: riderRow,
-        };
-      }
-
-      if (offerRow.status !== 'PENDING') {
-        metrics.inc('assignment_conflicts_total');
-        throw new AppError(
-          409,
-          offerRow.status === 'EXPIRED' ? 'OFFER_EXPIRED' : 'OFFER_UNAVAILABLE',
-          `Offer is ${offerRow.status} and cannot be accepted`
-        );
-      }
-
-      // Strictly enforce expiration against database NOW() even if delayed worker has not run yet
-      if (new Date(offerRow.expiresAt).getTime() <= dbNow.getTime()) {
-        await tx.riderOffer.update({
-          where: { id: offerId },
-          data: { status: 'EXPIRED', respondedAt: dbNow },
-        });
-        metrics.inc('assignment_conflicts_total');
-        throw new AppError(409, 'OFFER_EXPIRED', 'This delivery offer has expired');
-      }
-
-      if (orderRow.status !== 'READY') {
-        metrics.inc('assignment_conflicts_total');
-        throw new AppError(
-          409,
-          'ORDER_NOT_READY',
-          `Order is currently ${orderRow.status} and cannot be assigned`
-        );
-      }
-
-      if (offerRow.existingAssignmentId) {
-        metrics.inc('assignment_conflicts_total');
-        throw new AppError(
-          409,
-          'ORDER_ALREADY_ASSIGNED',
-          'Order has already been assigned to another rider'
-        );
-      }
-
-      // Atomic conditional capacity check & increment (also protected by PostgreSQL CHECK constraint)
-      const capUpdate = await tx.$executeRaw`
-        UPDATE "Rider"
-        SET "activeOrdersCount" = "activeOrdersCount" + 1,
+      ),
+      expire_if_late AS (
+        UPDATE "RiderOffer" ro
+        SET "status" = 'EXPIRED'::"OfferStatus",
+            "respondedAt" = lof."dbNow"
+        FROM locked_offer lof
+        WHERE ro."id" = lof."id"
+          AND lof."status" = 'PENDING'
+          AND lof."expiresAt" <= lof."dbNow"
+        RETURNING ro."id"
+      ),
+      can_accept AS (
+        SELECT lof.*
+        FROM locked_offer lof
+        WHERE lof."status" = 'PENDING'
+          AND lof."expiresAt" > lof."dbNow"
+          AND lof."orderStatus" = 'READY'
+          AND lof."existingAssignmentId" IS NULL
+          AND lof."activeOrdersCount" < lof."capacity"
+      ),
+      inc_rider AS (
+        UPDATE "Rider" r
+        SET "activeOrdersCount" = r."activeOrdersCount" + 1,
             "updatedAt" = NOW()
-        WHERE "id" = ${riderId}
-          AND "activeOrdersCount" < "capacity"
-      `;
-      if (capUpdate === 0) {
-        metrics.inc('assignment_conflicts_total');
-        throw new AppError(
-          409,
-          'RIDER_CAPACITY_EXCEEDED',
-          `Rider has reached maximum capacity (${riderRow.capacity})`
-        );
-      }
-
-      const assignment = await tx.riderAssignment.create({
-        data: {
-          orderId: orderRow.id,
-          riderId,
-          offerId,
-          distanceToPickupKm: offerRow.distanceKm,
-          batchedWithOrderId: offerRow.batchOrderId,
-          assignedAt: dbNow,
-        },
-      });
-
-      await tx.$executeRaw`
-        WITH accept_offer AS (
-          UPDATE "RiderOffer"
-          SET "status" = 'ACCEPTED'::"OfferStatus", "respondedAt" = ${dbNow}
-          WHERE "id" = ${offerId}
-        ),
-        cancel_competing AS (
-          UPDATE "RiderOffer"
-          SET "status" = 'CANCELLED'::"OfferStatus", "respondedAt" = ${dbNow}
-          WHERE "orderId" = ${orderRow.id}
-            AND "id" <> ${offerId}
-            AND "status" = 'PENDING'
+        FROM can_accept ca
+        WHERE r."id" = ca."riderId"
+          AND r."activeOrdersCount" < r."capacity"
+        RETURNING r."id"
+      ),
+      ins_assignment AS (
+        INSERT INTO "RiderAssignment" (
+          "id", "orderId", "riderId", "offerId", "distanceToPickupKm", "batchedWithOrderId", "assignedAt"
         )
+        SELECT
+          ${newAssignmentId}, ca."orderId", ca."riderId", ca."id",
+          ca."distanceKm", ca."batchOrderId", ca."dbNow"
+        FROM can_accept ca
+        JOIN inc_rider ir ON ir."id" = ca."riderId"
+        RETURNING "id", "orderId"
+      ),
+      upd_accept AS (
+        UPDATE "RiderOffer" ro
+        SET "status" = 'ACCEPTED'::"OfferStatus",
+            "respondedAt" = ca."dbNow"
+        FROM can_accept ca
+        JOIN ins_assignment ia ON ia."orderId" = ca."orderId"
+        WHERE ro."id" = ca."id"
+      ),
+      upd_cancel_competing AS (
+        UPDATE "RiderOffer" ro
+        SET "status" = 'CANCELLED'::"OfferStatus",
+            "respondedAt" = ca."dbNow"
+        FROM can_accept ca
+        JOIN ins_assignment ia ON ia."orderId" = ca."orderId"
+        WHERE ro."orderId" = ca."orderId"
+          AND ro."id" <> ca."id"
+          AND ro."status" = 'PENDING'::"OfferStatus"
+      ),
+      ins_attempt AS (
         INSERT INTO "DispatchAttempt" (
           "id", "orderId", "attemptNumber", "radiusKm", "selectedRiderId", "offerId", "status", "reason"
         )
-        VALUES (
-          gen_random_uuid()::text, ${orderRow.id}, 1, ${env.DISPATCH_RADIUS_KM}, ${riderId}, ${offerId},
+        SELECT
+          ${newAttemptId}, ca."orderId", 1, ${env.DISPATCH_RADIUS_KM}, ca."riderId", ca."id",
           'ACCEPTED'::"DispatchAttemptStatus", 'Rider accepted delivery offer'
-        )
-      `;
+        FROM can_accept ca
+        JOIN ins_assignment ia ON ia."orderId" = ca."orderId"
+      )
+      SELECT
+        CASE
+          WHEN NOT EXISTS (SELECT 1 FROM offer_ref) THEN 'OFFER_NOT_FOUND'
+          WHEN EXISTS (SELECT 1 FROM offer_ref WHERE "riderId" <> ${riderId}) THEN 'FORBIDDEN'
+          WHEN EXISTS (
+            SELECT 1 FROM locked_offer
+            WHERE "status" = 'ACCEPTED'
+              AND "existingAssignmentId" IS NOT NULL
+              AND "existingRiderId" = ${riderId}
+          ) THEN 'IDEMPOTENT'
+          WHEN EXISTS (SELECT 1 FROM expire_if_late) THEN 'OFFER_EXPIRED'
+          WHEN EXISTS (SELECT 1 FROM locked_offer WHERE "status" = 'EXPIRED') THEN 'OFFER_EXPIRED'
+          WHEN EXISTS (SELECT 1 FROM locked_offer WHERE "status" <> 'PENDING') THEN 'OFFER_UNAVAILABLE'
+          WHEN EXISTS (SELECT 1 FROM locked_offer WHERE "orderStatus" <> 'READY') THEN 'ORDER_NOT_READY'
+          WHEN EXISTS (SELECT 1 FROM locked_offer WHERE "existingAssignmentId" IS NOT NULL) THEN 'ORDER_ALREADY_ASSIGNED'
+          WHEN NOT EXISTS (SELECT 1 FROM inc_rider) THEN 'RIDER_CAPACITY_EXCEEDED'
+          ELSE 'ACCEPTED'
+        END AS "outcome",
+        COALESCE(
+          (SELECT "id" FROM ins_assignment),
+          (SELECT "existingAssignmentId" FROM locked_offer)
+        ) AS "assignment_id",
+        (SELECT "id" FROM locked_order) AS "order_id",
+        (SELECT "status" FROM locked_order) AS "order_status",
+        (SELECT "total" FROM locked_order) AS "order_total",
+        (SELECT "deliveryLat" FROM locked_order) AS "delivery_lat",
+        (SELECT "deliveryLng" FROM locked_order) AS "delivery_lng",
+        (SELECT "restaurantLat" FROM locked_order) AS "restaurant_lat",
+        (SELECT "restaurantLng" FROM locked_order) AS "restaurant_lng",
+        (SELECT "capacity" FROM locked_rider) AS "rider_capacity",
+        (SELECT "isOnline" FROM locked_rider) AS "rider_online",
+        (SELECT "lastLat" FROM locked_rider) AS "rider_lat",
+        (SELECT "lastLng" FROM locked_rider) AS "rider_lng",
+        (SELECT "lastSeenAt" FROM locked_rider) AS "rider_last_seen",
+        (SELECT "riderName" FROM locked_rider) AS "rider_name"
+    `;
 
-      return {
-        idempotent: false as const,
-        assignmentId: assignment.id,
-        order: orderRow,
-        rider: riderRow,
-      };
-    }, { maxWait: 15000, timeout: 30000 });
+    const row = rows[0];
+    if (row.outcome === 'OFFER_NOT_FOUND') {
+      throw new AppError(404, 'OFFER_NOT_FOUND', `Offer ${offerId} not found`);
+    }
+    if (row.outcome === 'FORBIDDEN') {
+      throw new AppError(403, 'FORBIDDEN', 'Offer does not belong to this rider');
+    }
+    if (row.outcome === 'OFFER_EXPIRED') {
+      metrics.inc('assignment_conflicts_total');
+      throw new AppError(409, 'OFFER_EXPIRED', 'This delivery offer has expired');
+    }
+    if (row.outcome === 'OFFER_UNAVAILABLE') {
+      metrics.inc('assignment_conflicts_total');
+      throw new AppError(409, 'OFFER_UNAVAILABLE', 'Offer is no longer available and cannot be accepted');
+    }
+    if (row.outcome === 'ORDER_NOT_READY') {
+      metrics.inc('assignment_conflicts_total');
+      throw new AppError(
+        409,
+        'ORDER_NOT_READY',
+        `Order is currently ${row.order_status} and cannot be assigned`
+      );
+    }
+    if (row.outcome === 'ORDER_ALREADY_ASSIGNED') {
+      metrics.inc('assignment_conflicts_total');
+      throw new AppError(
+        409,
+        'ORDER_ALREADY_ASSIGNED',
+        'Order has already been assigned to another rider'
+      );
+    }
+    if (row.outcome === 'RIDER_CAPACITY_EXCEEDED') {
+      metrics.inc('assignment_conflicts_total');
+      throw new AppError(
+        409,
+        'RIDER_CAPACITY_EXCEEDED',
+        `Rider has reached maximum capacity (${row.rider_capacity})`
+      );
+    }
+
+    const isIdempotent = row.outcome === 'IDEMPOTENT';
 
     // Only emit assignment metrics & SSE Pub/Sub event on the authoritative initial acceptance,
-    // never on duplicate idempotent retries.
-    if (!result.idempotent) {
+    // asynchronously so the HTTP response returns immediately after DB commit.
+    if (!isIdempotent) {
       metrics.inc('dispatch_assignments_total');
+      setImmediate(() => {
+        void (async () => {
+          const redis = getRedis();
+          if (await ensureRedisConnected(redis)) {
+            await redis.del(riderIdleKey(riderId)).catch(() => {});
+          }
 
-      const redis = getRedis();
-      if (await ensureRedisConnected(redis)) {
-        await redis.del(riderIdleKey(riderId)).catch(() => {});
-      }
+          const riderLocation = await getFreshRiderLocation(riderId, {
+            lastLat: row.rider_lat,
+            lastLng: row.rider_lng,
+            lastSeenAt: row.rider_last_seen,
+            isOnline: row.rider_online ?? false,
+          });
+          const eta = calculateDeliveryEta({
+            status: row.order_status as 'READY',
+            riderLat: riderLocation.lat,
+            riderLng: riderLocation.lng,
+            restaurantLat: row.restaurant_lat ?? null,
+            restaurantLng: row.restaurant_lng ?? null,
+            deliveryLat: row.delivery_lat!,
+            deliveryLng: row.delivery_lng!,
+            averageSpeedKmh: env.AVERAGE_RIDER_SPEED_KMH,
+          });
 
-      const riderLocation = await getFreshRiderLocation(riderId, {
-        lastLat: result.rider.lastLat,
-        lastLng: result.rider.lastLng,
-        lastSeenAt: result.rider.lastSeenAt,
-        isOnline: result.rider.isOnline,
-      });
-      const eta = calculateDeliveryEta({
-        status: result.order.status as 'READY',
-        riderLat: riderLocation.lat,
-        riderLng: riderLocation.lng,
-        restaurantLat: result.order.restaurantLat,
-        restaurantLng: result.order.restaurantLng,
-        deliveryLat: result.order.deliveryLat,
-        deliveryLng: result.order.deliveryLng,
-        averageSpeedKmh: env.AVERAGE_RIDER_SPEED_KMH,
-      });
-
-      await publishTrackingEvent(result.order.id, 'assignment', {
-        order_id: result.order.id,
-        status: result.order.status,
-        rider_id: riderId,
-        rider_name: result.rider.riderName,
-        rider_online: riderLocation.isOnline,
-        last_seen_at: riderLocation.lastSeenAt,
-        lat: riderLocation.lat,
-        lng: riderLocation.lng,
-        eta_seconds: eta.etaSeconds,
-        distance_remaining_km: eta.distanceRemainingKm,
-        assignment_id: result.assignmentId,
-        updated_at: new Date().toISOString(),
+          await publishTrackingEvent(row.order_id!, 'assignment', {
+            order_id: row.order_id!,
+            status: row.order_status!,
+            rider_id: riderId,
+            rider_name: row.rider_name ?? null,
+            rider_online: riderLocation.isOnline,
+            last_seen_at: riderLocation.lastSeenAt,
+            lat: riderLocation.lat,
+            lng: riderLocation.lng,
+            eta_seconds: eta.etaSeconds,
+            distance_remaining_km: eta.distanceRemainingKm,
+            assignment_id: row.assignment_id,
+            updated_at: new Date().toISOString(),
+          });
+        })();
       });
     }
 
     res.status(200).json({
-      id: result.order.id,
-      status: result.order.status,
-      total: Number(result.order.total),
-      assignment_id: result.assignmentId,
-      order_id: result.order.id,
+      id: row.order_id,
+      status: row.order_status,
+      total: Number(row.order_total),
+      assignment_id: row.assignment_id,
+      order_id: row.order_id,
       rider_id: riderId,
       offer_id: offerId,
-      idempotent: result.idempotent,
+      idempotent: isIdempotent,
     });
   })
 );

@@ -104,129 +104,205 @@ paymentsRouter.post(
       )
       .digest('hex');
 
-    const result = await prisma.$transaction(async (tx) => {
-      // Check existing event ID for replay / conflict protection
-      const existingEvent = await tx.paymentWebhookEvent.findUnique({
-        where: { eventId: payload.id },
-      });
-      if (existingEvent) {
-        if (existingEvent.payloadHash !== payloadHash) {
-          throw new AppError(
-            409,
-            'WEBHOOK_EVENT_CONFLICT',
-            'Event ID was already processed with a different payload'
-          );
-        }
-        const existingOrder = await tx.order.findUnique({
-          where: { id: payload.data.order_id },
-        });
-        return {
-          duplicate: true,
-          order: existingOrder,
-        };
-      }
+    const receivedAmountNum = Number(payload.data.amount);
+    const now = new Date();
+    const webhookRowId = crypto.randomUUID();
+    const newPaymentRowId = crypto.randomUUID();
+    const currency = payload.data.currency || 'INR';
+    const providerRef = payload.data.provider_ref || payload.id;
+    const rawPayloadStr = rawBody.toString('utf8');
 
-      // Lock the target order row before validating amount and updating payment state
-      const orderRows = await tx.$queryRaw<
-        Array<{ id: string; status: string; total: string; paymentStatus: string }>
-      >`SELECT "id", "status", "total"::text, "paymentStatus" FROM "Order" WHERE "id" = ${payload.data.order_id} FOR UPDATE`;
+    let nextPaymentStatus: PaymentStatus = PaymentStatus.PENDING;
+    if (payload.type === 'payment.succeeded') nextPaymentStatus = PaymentStatus.SUCCEEDED;
+    if (payload.type === 'payment.failed') nextPaymentStatus = PaymentStatus.FAILED;
+    if (payload.type === 'payment.refunded') nextPaymentStatus = PaymentStatus.REFUNDED;
 
-      if (orderRows.length === 0) {
-        throw new AppError(404, 'ORDER_NOT_FOUND', `Order ${payload.data.order_id} not found`);
-      }
-      const orderRow = orderRows[0];
-      const expectedTotal = Number(orderRow.total);
-      const receivedAmount = Number(payload.data.amount);
+    // Single-RTT atomic PostgreSQL CTE: checks replay, locks Order FOR UPDATE, validates amount,
+    // inserts PaymentWebhookEvent, guards against SUCCEEDED->FAILED downgrade, updates Order & upserts Payment.
+    const rows = await prisma.$queryRaw<
+      Array<{
+        outcome: string;
+        order_id: string | null;
+        order_status: string | null;
+        order_total: string | null;
+        order_payment_status: string | null;
+      }>
+    >`
+      WITH existing_evt AS (
+        SELECT "eventId", "payloadHash", "orderId"
+        FROM "PaymentWebhookEvent"
+        WHERE "eventId" = ${payload.id}
+        LIMIT 1
+      ),
+      locked_order AS (
+        SELECT o."id", o."status"::text AS "status", o."total", o."paymentStatus"::text AS "paymentStatus"
+        FROM "Order" o
+        WHERE o."id" = ${payload.data.order_id}
+          AND NOT EXISTS (SELECT 1 FROM existing_evt)
+        FOR UPDATE OF o
+      ),
+      validated AS (
+        SELECT
+          lo."id",
+          lo."status",
+          lo."total",
+          lo."paymentStatus",
+          (ABS(lo."total"::numeric - ${receivedAmountNum}::numeric) <= 0.01) AS "amount_ok",
+          (lo."paymentStatus" = 'SUCCEEDED' AND ${nextPaymentStatus}::text = 'FAILED') AS "downgrade_blocked"
+        FROM locked_order lo
+      ),
+      ins_evt AS (
+        INSERT INTO "PaymentWebhookEvent" (
+          "id", "eventId", "eventType", "orderId", "amount", "payloadHash", "rawPayload", "processedAt"
+        )
+        SELECT
+          ${webhookRowId}, ${payload.id}, ${payload.type}, v."id",
+          ${receivedAmountNum}, ${payloadHash}, ${rawPayloadStr}, ${now}
+        FROM validated v
+        WHERE v."amount_ok" = true
+        ON CONFLICT ("eventId") DO NOTHING
+        RETURNING "orderId"
+      ),
+      upd_order AS (
+        UPDATE "Order" o
+        SET "paymentStatus" = ${nextPaymentStatus}::"PaymentStatus",
+            "updatedAt" = ${now}
+        FROM validated v
+        JOIN ins_evt ie ON ie."orderId" = v."id"
+        WHERE o."id" = v."id"
+          AND v."downgrade_blocked" = false
+        RETURNING o."id", o."status"::text AS "status", o."total"::text AS "total", o."paymentStatus"::text AS "paymentStatus"
+      ),
+      upsert_payment AS (
+        INSERT INTO "Payment" (
+          "id", "orderId", "amount", "currency", "status", "providerRef", "webhookEventId", "paidAt", "createdAt", "updatedAt"
+        )
+        SELECT
+          ${newPaymentRowId}, v."id", ${receivedAmountNum}, ${currency}, ${nextPaymentStatus}::"PaymentStatus",
+          ${providerRef}, ${payload.id},
+          CASE WHEN ${nextPaymentStatus}::text = 'SUCCEEDED' THEN ${now} ELSE NULL END,
+          ${now}, ${now}
+        FROM validated v
+        JOIN ins_evt ie ON ie."orderId" = v."id"
+        WHERE v."downgrade_blocked" = false
+        ON CONFLICT ("orderId") DO UPDATE SET
+          "status" = EXCLUDED."status",
+          "amount" = EXCLUDED."amount",
+          "currency" = EXCLUDED."currency",
+          "providerRef" = EXCLUDED."providerRef",
+          "webhookEventId" = EXCLUDED."webhookEventId",
+          "paidAt" = COALESCE(EXCLUDED."paidAt", "Payment"."paidAt"),
+          "updatedAt" = EXCLUDED."updatedAt"
+      ),
+      existing_order AS (
+        SELECT o."id", o."status"::text AS "status", o."total"::text AS "total", o."paymentStatus"::text AS "paymentStatus"
+        FROM "Order" o
+        JOIN existing_evt ee ON ee."orderId" = o."id"
+        WHERE ee."payloadHash" = ${payloadHash}
+      )
+      SELECT
+        CASE
+          WHEN EXISTS (SELECT 1 FROM existing_evt WHERE "payloadHash" <> ${payloadHash}) THEN 'CONFLICT'
+          WHEN EXISTS (SELECT 1 FROM existing_evt) THEN 'DUPLICATE'
+          WHEN NOT EXISTS (SELECT 1 FROM locked_order) THEN 'ORDER_NOT_FOUND'
+          WHEN EXISTS (SELECT 1 FROM validated WHERE "amount_ok" = false) THEN 'AMOUNT_MISMATCH'
+          WHEN NOT EXISTS (SELECT 1 FROM ins_evt) THEN 'RACE_DUPLICATE'
+          WHEN EXISTS (SELECT 1 FROM validated WHERE "downgrade_blocked" = true) THEN 'DOWNGRADE_IGNORED'
+          ELSE 'UPDATED'
+        END AS "outcome",
+        COALESCE(
+          (SELECT "id" FROM upd_order),
+          (SELECT "id" FROM existing_order),
+          (SELECT "id" FROM validated)
+        ) AS "order_id",
+        COALESCE(
+          (SELECT "status" FROM upd_order),
+          (SELECT "status" FROM existing_order),
+          (SELECT "status" FROM validated)
+        ) AS "order_status",
+        COALESCE(
+          (SELECT "total" FROM upd_order),
+          (SELECT "total" FROM existing_order),
+          (SELECT "total"::text FROM validated)
+        ) AS "order_total",
+        COALESCE(
+          (SELECT "paymentStatus" FROM upd_order),
+          (SELECT "paymentStatus" FROM existing_order),
+          (SELECT "paymentStatus" FROM validated)
+        ) AS "order_payment_status"
+    `;
 
-      if (Math.abs(expectedTotal - receivedAmount) > 0.01) {
-        metrics.inc('payments_failed_total');
+    const row = rows[0];
+    if (row.outcome === 'CONFLICT') {
+      throw new AppError(
+        409,
+        'WEBHOOK_EVENT_CONFLICT',
+        'Event ID was already processed with a different payload'
+      );
+    }
+    if (row.outcome === 'ORDER_NOT_FOUND') {
+      throw new AppError(404, 'ORDER_NOT_FOUND', `Order ${payload.data.order_id} not found`);
+    }
+    if (row.outcome === 'AMOUNT_MISMATCH') {
+      metrics.inc('payments_failed_total');
+      throw new AppError(
+        422,
+        'PAYMENT_AMOUNT_MISMATCH',
+        `Payment amount ${receivedAmountNum} does not match order total ${row.order_total}`
+      );
+    }
+    if (row.outcome === 'RACE_DUPLICATE') {
+      const existing = await prisma.paymentWebhookEvent.findUnique({ where: { eventId: payload.id } });
+      if (existing && existing.payloadHash !== payloadHash) {
         throw new AppError(
-          422,
-          'PAYMENT_AMOUNT_MISMATCH',
-          `Payment amount ${receivedAmount} does not match order total ${expectedTotal}`
+          409,
+          'WEBHOOK_EVENT_CONFLICT',
+          'Event ID was already processed with a different payload'
         );
       }
-
-      await tx.paymentWebhookEvent.create({
-        data: {
-          eventId: payload.id,
-          eventType: payload.type,
-          orderId: orderRow.id,
-          amount: receivedAmount,
-          payloadHash,
-          rawPayload: rawBody.toString('utf8'),
-        },
+      const existingOrder = await prisma.order.findUnique({ where: { id: payload.data.order_id } });
+      res.status(200).json({
+        received: true,
+        duplicate: true,
+        event_id: payload.id,
+        ...(existingOrder
+          ? {
+              id: existingOrder.id,
+              status: existingOrder.status,
+              total: Number(existingOrder.total),
+              payment_status: existingOrder.paymentStatus,
+            }
+          : {}),
       });
+      return;
+    }
 
-      let nextPaymentStatus: PaymentStatus = PaymentStatus.PENDING;
-      if (payload.type === 'payment.succeeded') nextPaymentStatus = PaymentStatus.SUCCEEDED;
-      if (payload.type === 'payment.failed') nextPaymentStatus = PaymentStatus.FAILED;
-      if (payload.type === 'payment.refunded') nextPaymentStatus = PaymentStatus.REFUNDED;
+    const isDuplicate = row.outcome === 'DUPLICATE' || row.outcome === 'DOWNGRADE_IGNORED';
 
-      // Never downgrade a SUCCEEDED payment via a late FAILED event
-      if (
-        orderRow.paymentStatus === 'SUCCEEDED' &&
-        nextPaymentStatus === PaymentStatus.FAILED
-      ) {
-        const currentOrder = await tx.order.findUniqueOrThrow({ where: { id: orderRow.id } });
-        return { duplicate: true, order: currentOrder };
-      }
-
-      const paidTimestamp = nextPaymentStatus === PaymentStatus.SUCCEEDED ? new Date() : undefined;
-      const updatedOrder = await tx.order.update({
-        where: { id: orderRow.id },
-        data: {
-          paymentStatus: nextPaymentStatus,
-          payment: {
-            upsert: {
-              update: {
-                status: nextPaymentStatus,
-                amount: receivedAmount,
-                currency: payload.data.currency || 'INR',
-                providerRef: payload.data.provider_ref || payload.id,
-                webhookEventId: payload.id,
-                ...(paidTimestamp ? { paidAt: paidTimestamp } : {}),
-              },
-              create: {
-                status: nextPaymentStatus,
-                amount: receivedAmount,
-                currency: payload.data.currency || 'INR',
-                providerRef: payload.data.provider_ref || payload.id,
-                webhookEventId: payload.id,
-                ...(paidTimestamp ? { paidAt: paidTimestamp } : {}),
-              },
-            },
-          },
-        },
-      });
-
-      return { duplicate: false, order: updatedOrder };
-    }, { maxWait: 15000, timeout: 30000 });
-
-    if (payload.type === 'payment.succeeded' && !result.duplicate) {
+    if (payload.type === 'payment.succeeded' && !isDuplicate) {
       metrics.inc('payments_succeeded_total');
       logger.info('payment_webhook_succeeded', {
         eventId: payload.id,
         orderId: payload.data.order_id,
       });
-      await publishTrackingEvent(payload.data.order_id, 'status', {
+      void publishTrackingEvent(payload.data.order_id, 'status', {
         order_id: payload.data.order_id,
-        status: result.order?.status ?? 'PLACED',
+        status: row.order_status ?? 'PLACED',
         payment_status: 'SUCCEEDED',
-        updated_at: new Date().toISOString(),
+        updated_at: now.toISOString(),
       });
     }
 
     res.status(200).json({
       received: true,
-      duplicate: result.duplicate,
+      duplicate: isDuplicate,
       event_id: payload.id,
-      ...(result.order
+      ...(row.order_id
         ? {
-            id: result.order.id,
-            status: result.order.status,
-            total: Number(result.order.total),
-            payment_status: result.order.paymentStatus,
+            id: row.order_id,
+            status: row.order_status,
+            total: Number(row.order_total),
+            payment_status: row.order_payment_status,
           }
         : {}),
     });

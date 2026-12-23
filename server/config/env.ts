@@ -51,7 +51,7 @@ function normalizeDatabaseUrl(raw: string | undefined): string {
     if (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') {
       const host = parsed.hostname.toLowerCase();
       if (!parsed.searchParams.has('connection_limit')) {
-        parsed.searchParams.set('connection_limit', '50');
+        parsed.searchParams.set('connection_limit', '60');
       }
       if (!parsed.searchParams.has('pool_timeout')) {
         parsed.searchParams.set('pool_timeout', '60');

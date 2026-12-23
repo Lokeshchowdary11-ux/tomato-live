@@ -83,7 +83,7 @@ async function findNearbyOnlineRidersFromRedis(
 
     const pipe = redis.pipeline();
     for (const [riderId] of raw) {
-      pipe.hgetall(REDIS_KEYS.riderMeta(riderId));
+      pipe.hmget(REDIS_KEYS.riderMeta(riderId), 'lastSeenMs', 'online');
     }
     metaResults = await pipe.exec();
   } catch (err) {
@@ -97,9 +97,9 @@ async function findNearbyOnlineRidersFromRedis(
 
   const candidates: GeoCandidate[] = [];
   raw.forEach(([riderId, distStr], idx) => {
-    const meta = (metaResults?.[idx]?.[1] ?? {}) as Record<string, string>;
-    const lastSeenMs = Number(meta.lastSeenMs || 0);
-    const isOnline = meta.online !== '0';
+    const vals = (metaResults?.[idx]?.[1] ?? []) as Array<string | null>;
+    const lastSeenMs = Number(vals[0] || 0);
+    const isOnline = vals[1] !== '0';
     if (!isOnline) return;
     if (lastSeenMs === 0 || nowMs - lastSeenMs > offlineThresholdMs) return;
 
@@ -143,7 +143,7 @@ async function computeZoneSurgeFactor(
         },
       },
     });
-    surgeCache.set(cellKey, { openReadyCount, expiresAtMs: nowMs + 2000 });
+    surgeCache.set(cellKey, { openReadyCount, expiresAtMs: nowMs + 5000 });
   }
 
   const ratio = openReadyCount / availableCapacity;
@@ -479,29 +479,27 @@ export async function processDispatchJob(job: Job<DispatchJobData>): Promise<voi
   metrics.inc('dispatch_offers_created_total');
   metrics.observeDispatchLatency(dispatchLatencyMs);
 
-  // Schedule durable delayed expiry job, clear empty-offer cache, & publish SSE event concurrently
+  // Schedule durable delayed expiry job synchronously; fire-and-forget cache clear & SSE publish
   const redisClient = getRedis();
-  await Promise.all([
-    enqueueOfferExpiryJob(
-      {
-        offerId: createdOfferId,
-        orderId,
-        riderId: chosen.rider.id,
-        attemptNumber,
-      },
-      env.OFFER_TIMEOUT_SECONDS
-    ),
-    publishTrackingEvent(orderId, 'status', {
-      order_id: orderId,
-      status: 'READY',
-      offer_id: createdOfferId,
-      offer_expires_at: expiresAt.toISOString(),
-      updated_at: new Date().toISOString(),
-    }),
-    ensureRedisConnected(redisClient).then((ok) =>
-      ok ? redisClient.del(`rider:offers_empty:${chosen.rider.id}`).catch(() => {}) : Promise.resolve()
-    ),
-  ]);
+  void publishTrackingEvent(orderId, 'status', {
+    order_id: orderId,
+    status: 'READY',
+    offer_id: createdOfferId,
+    offer_expires_at: expiresAt.toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+  void ensureRedisConnected(redisClient).then((ok) =>
+    ok ? redisClient.del(`rider:offers_empty:${chosen.rider.id}`).catch(() => {}) : Promise.resolve()
+  );
+  await enqueueOfferExpiryJob(
+    {
+      offerId: createdOfferId,
+      orderId,
+      riderId: chosen.rider.id,
+      attemptNumber,
+    },
+    env.OFFER_TIMEOUT_SECONDS
+  );
 
   logger.info('dispatch_offer_created', {
     orderId,
@@ -579,7 +577,7 @@ export function startDispatchWorkers(): StartedWorkers {
 
   const dispatchWorker = new Worker<DispatchJobData>(QUEUE_NAMES.dispatch, processDispatchJob, {
     connection,
-    concurrency: 20,
+    concurrency: 50,
     stalledInterval: 120000,
     drainDelay: 30,
   });
@@ -589,7 +587,7 @@ export function startDispatchWorkers(): StartedWorkers {
     processOfferExpiryJob,
     {
       connection,
-      concurrency: 15,
+      concurrency: 30,
       stalledInterval: 120000,
       drainDelay: 30,
     }
