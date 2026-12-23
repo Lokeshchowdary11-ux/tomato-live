@@ -49,6 +49,12 @@ function normalizeDatabaseUrl(raw: string | undefined): string {
     const parsed = new URL(cleaned);
     if (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') {
       const host = parsed.hostname.toLowerCase();
+      if (!parsed.searchParams.has('connection_limit')) {
+        parsed.searchParams.set('connection_limit', '50');
+      }
+      if (!parsed.searchParams.has('pool_timeout')) {
+        parsed.searchParams.set('pool_timeout', '60');
+      }
       if (host.includes('neon.tech')) {
         if (!parsed.searchParams.has('sslmode')) {
           parsed.searchParams.set('sslmode', 'require');
@@ -59,8 +65,8 @@ function normalizeDatabaseUrl(raw: string | undefined): string {
         if (!parsed.searchParams.has('connect_timeout')) {
           parsed.searchParams.set('connect_timeout', '15');
         }
-        return parsed.toString();
       }
+      return parsed.toString();
     }
   } catch {
     // Return cleaned string so callers surface a clear error instead of crashing at import time

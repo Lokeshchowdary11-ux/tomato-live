@@ -17,6 +17,7 @@ import { enqueueDispatchJob } from '../dispatch/dispatch.queue.ts';
 import { getFreshRiderLocation } from '../tracking/tracking.helper.ts';
 
 const riderIdleKey = (riderId: string) => `rider:idle:${riderId}`;
+const riderEmptyOffersKey = (riderId: string) => `rider:offers_empty:${riderId}`;
 
 export const ridersRouter = Router();
 
@@ -116,6 +117,7 @@ ridersRouter.post(
     const redisReady = await ensureRedisConnected(redis);
 
     let shouldPersistDbSample = true;
+    let isIdleCached = false;
     if (redisReady) {
       const pipe = redis.pipeline();
       if (isOnline) {
@@ -130,9 +132,11 @@ ridersRouter.post(
         online: isOnline ? '1' : '0',
       });
       pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, riderId);
-      pipe.set(REDIS_KEYS.riderSampleAt(riderId), String(nowMs), 'EX', 20, 'NX');
+      pipe.set(REDIS_KEYS.riderSampleAt(riderId), String(nowMs), 'EX', 45, 'NX');
+      pipe.get(riderIdleKey(riderId));
       const results = await pipe.exec();
-      const setNxResult = results?.[results.length - 1]?.[1];
+      const setNxResult = results?.[results.length - 2]?.[1];
+      isIdleCached = results?.[results.length - 1]?.[1] === '1';
       shouldPersistDbSample = setNxResult === 'OK' || !isOnline;
     }
 
@@ -154,19 +158,16 @@ ridersRouter.post(
     metrics.inc('location_updates_total');
 
     // Broadcast updated location + recomputed ETA to active assigned orders via Redis Pub/Sub.
-    // Fast path: skip the 4-table PostgreSQL JOIN when Redis confirms the rider is idle (TTL 30s, invalidated on accept).
-    if (redisReady) {
-      const isIdleCached = await redis.get(riderIdleKey(riderId));
-      if (isIdleCached === '1') {
-        res.json({
-          rider_id: riderId,
-          lat: parsed.lat,
-          lng: parsed.lng,
-          is_online: isOnline,
-          updated_at: nowIso,
-        });
-        return;
-      }
+    // Fast path: skip the PostgreSQL JOIN when Redis pipeline confirms the online rider is idle.
+    if (redisReady && isOnline && isIdleCached) {
+      res.json({
+        rider_id: riderId,
+        lat: parsed.lat,
+        lng: parsed.lng,
+        is_online: isOnline,
+        updated_at: nowIso,
+      });
+      return;
     }
 
     const activeAssignments = await prisma.riderAssignment.findMany({
@@ -259,6 +260,16 @@ ridersRouter.get(
       throw new AppError(403, 'FORBIDDEN', 'You can only view your own delivery offers');
     }
 
+    const redis = getRedis();
+    const redisReady = await ensureRedisConnected(redis);
+    if (redisReady) {
+      const emptyCached = await redis.get(riderEmptyOffersKey(riderId)).catch(() => null);
+      if (emptyCached === '1') {
+        res.json({ offers: [] });
+        return;
+      }
+    }
+
     const now = new Date();
     const pendingOffers = await prisma.riderOffer.findMany({
       where: {
@@ -276,6 +287,10 @@ ridersRouter.get(
         orderId: true,
       },
     });
+
+    if (pendingOffers.length === 0 && redisReady) {
+      await redis.set(riderEmptyOffersKey(riderId), '1', 'EX', 3).catch(() => {});
+    }
 
     res.json({
       offers: pendingOffers.map((o) => ({
@@ -369,26 +384,68 @@ ridersRouter.post(
     }
 
     const result = await prisma.$transaction(async (tx) => {
-      // Acquire authoritative database clock timestamp once inside the transaction
-      const clockRows = await tx.$queryRaw<Array<{ now: Date }>>`SELECT NOW() AS "now"`;
-      const dbNow = clockRows[0].now;
-
-      // Consistent lock ordering: Order -> Rider -> Offer
-      const orderRows = await tx.$queryRaw<Array<{ id: string; status: string }>>`
-        SELECT "id", "status" FROM "Order" WHERE "id" = ${offerLookup.orderId} FOR UPDATE
+      // Consistent lock ordering: Order -> Rider -> Offer.
+      // Read Order + Restaurant + DB NOW() first (locks Order); check RiderAssignment AFTER lock acquisition
+      // so READ COMMITTED gets a fresh post-lock snapshot if a concurrent accept just committed.
+      const orderRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          status: string;
+          total: string;
+          restaurantId: string;
+          deliveryLat: number;
+          deliveryLng: number;
+          restaurantLat: number;
+          restaurantLng: number;
+          dbNow: Date;
+        }>
+      >`
+        SELECT
+          o."id",
+          o."status"::text AS "status",
+          o."total"::text AS "total",
+          o."restaurantId",
+          o."deliveryLat",
+          o."deliveryLng",
+          rest."lat" AS "restaurantLat",
+          rest."lng" AS "restaurantLng",
+          NOW() AS "dbNow"
+        FROM "Order" o
+        JOIN "Restaurant" rest ON rest."id" = o."restaurantId"
+        WHERE o."id" = ${offerLookup.orderId}
+        FOR UPDATE OF o
       `;
       if (orderRows.length === 0) {
         throw new AppError(404, 'ORDER_NOT_FOUND', 'Associated order no longer exists');
       }
       const orderRow = orderRows[0];
+      const dbNow = orderRow.dbNow;
 
       const riderRows = await tx.$queryRaw<
-        Array<{ id: string; capacity: number; activeOrdersCount: number; isOnline: boolean }>
+        Array<{
+          id: string;
+          capacity: number;
+          activeOrdersCount: number;
+          isOnline: boolean;
+          lastLat: number | null;
+          lastLng: number | null;
+          lastSeenAt: Date | null;
+          riderName: string;
+        }>
       >`
-        SELECT "id", "capacity", "activeOrdersCount", "isOnline"
-        FROM "Rider"
-        WHERE "id" = ${riderId}
-        FOR UPDATE
+        SELECT
+          r."id",
+          r."capacity",
+          r."activeOrdersCount",
+          r."isOnline",
+          r."lastLat",
+          r."lastLng",
+          r."lastSeenAt",
+          u."name" AS "riderName"
+        FROM "Rider" r
+        JOIN "User" u ON u."id" = r."userId"
+        WHERE r."id" = ${riderId}
+        FOR UPDATE OF r
       `;
       if (riderRows.length === 0) {
         throw new AppError(404, 'RIDER_NOT_FOUND', `Rider ${riderId} not found`);
@@ -402,24 +459,37 @@ ridersRouter.post(
           expiresAt: Date;
           distanceKm: number | null;
           batchOrderId: string | null;
+          existingAssignmentId: string | null;
+          existingRiderId: string | null;
         }>
       >`
-        SELECT "id", "status", "expiresAt", "distanceKm", "batchOrderId"
-        FROM "RiderOffer"
-        WHERE "id" = ${offerId}
-        FOR UPDATE
+        SELECT
+          ro."id",
+          ro."status"::text AS "status",
+          ro."expiresAt",
+          ro."distanceKm",
+          ro."batchOrderId",
+          ra."id" AS "existingAssignmentId",
+          ra."riderId" AS "existingRiderId"
+        FROM "RiderOffer" ro
+        LEFT JOIN "RiderAssignment" ra ON ra."orderId" = ro."orderId"
+        WHERE ro."id" = ${offerId}
+        FOR UPDATE OF ro
       `;
       const offerRow = offerRows[0];
 
       // Idempotent handling: if this exact offer was already accepted by this rider, return success
-      if (offerRow.status === 'ACCEPTED') {
-        const existingAssignment = await tx.riderAssignment.findUnique({
-          where: { orderId: orderRow.id },
-        });
-        if (existingAssignment && existingAssignment.riderId === riderId) {
-          const orderObj = await tx.order.findUniqueOrThrow({ where: { id: orderRow.id } });
-          return { idempotent: true, assignment: existingAssignment, order: orderObj };
-        }
+      if (
+        offerRow.status === 'ACCEPTED' &&
+        offerRow.existingAssignmentId &&
+        offerRow.existingRiderId === riderId
+      ) {
+        return {
+          idempotent: true as const,
+          assignmentId: offerRow.existingAssignmentId,
+          order: orderRow,
+          rider: riderRow,
+        };
       }
 
       if (offerRow.status !== 'PENDING') {
@@ -450,10 +520,7 @@ ridersRouter.post(
         );
       }
 
-      const existingOrderAssignment = await tx.riderAssignment.findUnique({
-        where: { orderId: orderRow.id },
-      });
-      if (existingOrderAssignment) {
+      if (offerRow.existingAssignmentId) {
         metrics.inc('assignment_conflicts_total');
         throw new AppError(
           409,
@@ -490,90 +557,84 @@ ridersRouter.post(
         },
       });
 
-      await tx.riderOffer.update({
-        where: { id: offerId },
-        data: { status: 'ACCEPTED', respondedAt: dbNow },
-      });
+      await tx.$executeRaw`
+        WITH accept_offer AS (
+          UPDATE "RiderOffer"
+          SET "status" = 'ACCEPTED'::"OfferStatus", "respondedAt" = ${dbNow}
+          WHERE "id" = ${offerId}
+        ),
+        cancel_competing AS (
+          UPDATE "RiderOffer"
+          SET "status" = 'CANCELLED'::"OfferStatus", "respondedAt" = ${dbNow}
+          WHERE "orderId" = ${orderRow.id}
+            AND "id" <> ${offerId}
+            AND "status" = 'PENDING'
+        )
+        INSERT INTO "DispatchAttempt" (
+          "id", "orderId", "attemptNumber", "radiusKm", "selectedRiderId", "offerId", "status", "reason"
+        )
+        VALUES (
+          gen_random_uuid()::text, ${orderRow.id}, 1, ${env.DISPATCH_RADIUS_KM}, ${riderId}, ${offerId},
+          'ACCEPTED'::"DispatchAttemptStatus", 'Rider accepted delivery offer'
+        )
+      `;
 
-      // Invalidate any competing pending offers on this order
-      await tx.riderOffer.updateMany({
-        where: {
-          orderId: orderRow.id,
-          id: { not: offerId },
-          status: 'PENDING',
-        },
-        data: { status: 'CANCELLED', respondedAt: dbNow },
-      });
-
-      await tx.dispatchAttempt.create({
-        data: {
-          orderId: orderRow.id,
-          attemptNumber: 1,
-          radiusKm: env.DISPATCH_RADIUS_KM,
-          selectedRiderId: riderId,
-          offerId,
-          status: 'ACCEPTED',
-          reason: 'Rider accepted delivery offer',
-        },
-      });
-
-      const orderObj = await tx.order.findUniqueOrThrow({ where: { id: orderRow.id } });
-      return { idempotent: false, assignment, order: orderObj };
+      return {
+        idempotent: false as const,
+        assignmentId: assignment.id,
+        order: orderRow,
+        rider: riderRow,
+      };
     }, { maxWait: 15000, timeout: 30000 });
 
+    // Only emit assignment metrics & SSE Pub/Sub event on the authoritative initial acceptance,
+    // never on duplicate idempotent retries.
     if (!result.idempotent) {
       metrics.inc('dispatch_assignments_total');
+
+      const redis = getRedis();
+      if (await ensureRedisConnected(redis)) {
+        await redis.del(riderIdleKey(riderId)).catch(() => {});
+      }
+
+      const riderLocation = await getFreshRiderLocation(riderId, {
+        lastLat: result.rider.lastLat,
+        lastLng: result.rider.lastLng,
+        lastSeenAt: result.rider.lastSeenAt,
+        isOnline: result.rider.isOnline,
+      });
+      const eta = calculateDeliveryEta({
+        status: result.order.status as 'READY',
+        riderLat: riderLocation.lat,
+        riderLng: riderLocation.lng,
+        restaurantLat: result.order.restaurantLat,
+        restaurantLng: result.order.restaurantLng,
+        deliveryLat: result.order.deliveryLat,
+        deliveryLng: result.order.deliveryLng,
+        averageSpeedKmh: env.AVERAGE_RIDER_SPEED_KMH,
+      });
+
+      await publishTrackingEvent(result.order.id, 'assignment', {
+        order_id: result.order.id,
+        status: result.order.status,
+        rider_id: riderId,
+        rider_name: result.rider.riderName,
+        rider_online: riderLocation.isOnline,
+        last_seen_at: riderLocation.lastSeenAt,
+        lat: riderLocation.lat,
+        lng: riderLocation.lng,
+        eta_seconds: eta.etaSeconds,
+        distance_remaining_km: eta.distanceRemainingKm,
+        assignment_id: result.assignmentId,
+        updated_at: new Date().toISOString(),
+      });
     }
-
-    // Immediately invalidate idle-rider cache so the very next 5s GPS ping broadcasts live SSE updates
-    const redis = getRedis();
-    if (await ensureRedisConnected(redis)) {
-      await redis.del(riderIdleKey(riderId)).catch(() => {});
-    }
-
-    const [riderProfile, restaurantProfile] = await Promise.all([
-      prisma.rider.findUnique({
-        where: { id: riderId },
-        include: { user: { select: { name: true } } },
-      }),
-      prisma.restaurant.findUnique({
-        where: { id: result.order.restaurantId },
-        select: { lat: true, lng: true },
-      }),
-    ]);
-
-    const riderLocation = await getFreshRiderLocation(riderId, riderProfile);
-    const eta = calculateDeliveryEta({
-      status: result.order.status,
-      riderLat: riderLocation.lat,
-      riderLng: riderLocation.lng,
-      restaurantLat: restaurantProfile?.lat ?? null,
-      restaurantLng: restaurantProfile?.lng ?? null,
-      deliveryLat: result.order.deliveryLat,
-      deliveryLng: result.order.deliveryLng,
-      averageSpeedKmh: env.AVERAGE_RIDER_SPEED_KMH,
-    });
-
-    await publishTrackingEvent(result.order.id, 'assignment', {
-      order_id: result.order.id,
-      status: result.order.status,
-      rider_id: riderId,
-      rider_name: riderProfile?.user?.name ?? null,
-      rider_online: riderLocation.isOnline,
-      last_seen_at: riderLocation.lastSeenAt,
-      lat: riderLocation.lat,
-      lng: riderLocation.lng,
-      eta_seconds: eta.etaSeconds,
-      distance_remaining_km: eta.distanceRemainingKm,
-      assignment_id: result.assignment.id,
-      updated_at: new Date().toISOString(),
-    });
 
     res.status(200).json({
       id: result.order.id,
       status: result.order.status,
       total: Number(result.order.total),
-      assignment_id: result.assignment.id,
+      assignment_id: result.assignmentId,
       order_id: result.order.id,
       rider_id: riderId,
       offer_id: offerId,

@@ -67,9 +67,11 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
         apiRequest<{ restaurants: RestaurantDTO[] }>('/api/restaurants'),
         apiRequest<{ orders: OrderSummary[] }>('/api/orders', { token }),
       ]);
-      setRestaurants(restRes.restaurants);
-      if (restRes.restaurants.length > 0 && !selectedRestId) {
-        setSelectedRestId(restRes.restaurants[0].id);
+      const withMenus = restRes.restaurants.filter((r) => r.menuItems.length > 0);
+      const visibleRestaurants = withMenus.length > 0 ? withMenus : restRes.restaurants;
+      setRestaurants(visibleRestaurants);
+      if (visibleRestaurants.length > 0 && !selectedRestId) {
+        setSelectedRestId(visibleRestaurants[0].id);
       }
       setOrders(ordersRes.orders);
       if (ordersRes.orders.length > 0 && !activeOrderId) {

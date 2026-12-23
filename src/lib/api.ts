@@ -16,6 +16,7 @@ export interface ReadinessState {
     postgres: { ok: boolean; latencyMs?: number; error?: string };
     redis: { ok: boolean; latencyMs?: number; error?: string };
     gemini_configured: boolean;
+    email_configured?: boolean;
     payment_webhook_configured: boolean;
     eval_hooks_enabled: boolean;
   };

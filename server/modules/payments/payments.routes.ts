@@ -172,30 +172,32 @@ paymentsRouter.post(
         return { duplicate: true, order: currentOrder };
       }
 
-      await tx.payment.upsert({
-        where: { orderId: orderRow.id },
-        update: {
-          status: nextPaymentStatus,
-          amount: receivedAmount,
-          currency: payload.data.currency || 'INR',
-          providerRef: payload.data.provider_ref || payload.id,
-          webhookEventId: payload.id,
-          ...(nextPaymentStatus === PaymentStatus.SUCCEEDED ? { paidAt: new Date() } : {}),
-        },
-        create: {
-          orderId: orderRow.id,
-          status: nextPaymentStatus,
-          amount: receivedAmount,
-          currency: payload.data.currency || 'INR',
-          providerRef: payload.data.provider_ref || payload.id,
-          webhookEventId: payload.id,
-          ...(nextPaymentStatus === PaymentStatus.SUCCEEDED ? { paidAt: new Date() } : {}),
-        },
-      });
-
+      const paidTimestamp = nextPaymentStatus === PaymentStatus.SUCCEEDED ? new Date() : undefined;
       const updatedOrder = await tx.order.update({
         where: { id: orderRow.id },
-        data: { paymentStatus: nextPaymentStatus },
+        data: {
+          paymentStatus: nextPaymentStatus,
+          payment: {
+            upsert: {
+              update: {
+                status: nextPaymentStatus,
+                amount: receivedAmount,
+                currency: payload.data.currency || 'INR',
+                providerRef: payload.data.provider_ref || payload.id,
+                webhookEventId: payload.id,
+                ...(paidTimestamp ? { paidAt: paidTimestamp } : {}),
+              },
+              create: {
+                status: nextPaymentStatus,
+                amount: receivedAmount,
+                currency: payload.data.currency || 'INR',
+                providerRef: payload.data.provider_ref || payload.id,
+                webhookEventId: payload.id,
+                ...(paidTimestamp ? { paidAt: paidTimestamp } : {}),
+              },
+            },
+          },
+        },
       });
 
       return { duplicate: false, order: updatedOrder };

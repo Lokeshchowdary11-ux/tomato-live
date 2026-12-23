@@ -189,6 +189,7 @@ export default function App() {
         open={authModal.open}
         initialMode={authModal.mode}
         initialRole={authModal.role}
+        emailConfigured={readiness?.dependencies.email_configured ?? true}
         onClose={() => setAuthModal((prev) => ({ ...prev, open: false }))}
         onAuthenticated={handleAuthenticated}
       />

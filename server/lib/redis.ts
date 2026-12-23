@@ -263,12 +263,14 @@ export async function publishTrackingEvent(
   const ready = await ensureRedisConnected(pub);
   if (!ready) return;
   try {
-    const payload = JSON.stringify({ event, data, ts: new Date().toISOString() });
-    await pub.publish(REDIS_KEYS.trackingChannel(orderId), payload);
-    await pub.publish(
+    const ts = new Date().toISOString();
+    const pipe = pub.pipeline();
+    pipe.publish(REDIS_KEYS.trackingChannel(orderId), JSON.stringify({ event, data, ts }));
+    pipe.publish(
       REDIS_KEYS.adminEventsChannel,
-      JSON.stringify({ event, order_id: orderId, data, ts: new Date().toISOString() })
+      JSON.stringify({ event, order_id: orderId, data, ts })
     );
+    await pipe.exec();
   } catch (err) {
     logger.warn('tracking_publish_failed', {
       orderId,

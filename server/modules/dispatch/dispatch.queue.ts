@@ -35,7 +35,7 @@ export function getDispatchQueue(): Queue<DispatchJobData> {
         attempts: 5,
         backoff: {
           type: 'exponential',
-          delay: 1500,
+          delay: 1000,
         },
         removeOnComplete: { count: 1000 },
         removeOnFail: { count: 2000 },
@@ -78,6 +78,35 @@ export async function enqueueDispatchJob(data: DispatchJobData, delayMs = 0): Pr
   return job.id ?? jobId;
 }
 
+/**
+ * Fast-path non-blocking dispatch after committing READY + OutboxEvent:
+ * Immediately enqueues the deduplicated BullMQ job and marks that exact outbox row PUBLISHED,
+ * eliminating the up-to-1s polling delay while preserving durable outbox recovery on failure.
+ */
+export async function triggerImmediateDispatchFromOutbox(
+  orderId: string,
+  outboxEventId: string
+): Promise<void> {
+  const jobId = await enqueueDispatchJob({
+    orderId,
+    attemptNumber: 1,
+    radiusKm: env.DISPATCH_RADIUS_KM,
+    outboxEventId,
+  });
+  if (!jobId) return;
+
+  await prisma.outboxEvent
+    .updateMany({
+      where: { id: outboxEventId, status: 'PENDING' },
+      data: {
+        status: 'PUBLISHED',
+        publishedAt: new Date(),
+        attempts: { increment: 1 },
+      },
+    })
+    .catch(() => {});
+}
+
 export async function enqueueOfferExpiryJob(
   data: OfferExpiryJobData,
   timeoutSeconds = env.OFFER_TIMEOUT_SECONDS
@@ -99,65 +128,93 @@ export async function enqueueOfferExpiryJob(
 let isRelayingOutbox = false;
 
 /**
- * Reliable transactional outbox relay: drains PENDING OutboxEvent rows into BullMQ.
- * Safe to invoke from the dedicated worker process or opportunistically after committing READY.
+ * Reliable batched transactional outbox relay: drains PENDING OutboxEvent rows into BullMQ
+ * using a single queue.addBulk() Redis round trip and a single batch updateMany() DB round trip.
  */
-export async function relayPendingOutboxEvents(batchSize = 50): Promise<number> {
+export async function relayPendingOutboxEvents(batchSize = 100): Promise<number> {
   if (isRelayingOutbox) return 0;
   isRelayingOutbox = true;
   try {
     const ready = await ensureRedisConnected(getRedis());
     if (!ready) return 0;
 
+    // Only relay rows older than 250ms so immediate triggers handle fresh READY commits without lock churn
+    const relayCutoff = new Date(Date.now() - 250);
     const events = await prisma.outboxEvent.findMany({
       where: {
         status: 'PENDING',
         eventType: 'ORDER_READY_FOR_DISPATCH',
+        createdAt: { lte: relayCutoff },
       },
       orderBy: { createdAt: 'asc' },
       take: batchSize,
     });
 
-    let published = 0;
-    for (const evt of events) {
-      try {
-        const payload = evt.payload as { orderId?: string };
-        if (!payload.orderId) {
-          await prisma.outboxEvent.update({
-            where: { id: evt.id },
-            data: { status: 'FAILED', lastError: 'Missing orderId in outbox payload' },
-          });
-          continue;
-        }
+    if (events.length === 0) return 0;
 
-        await enqueueDispatchJob({
+    const invalidIds: string[] = [];
+    const validJobs: Array<{
+      evtId: string;
+      name: string;
+      data: DispatchJobData;
+      opts: { jobId: string };
+    }> = [];
+
+    for (const evt of events) {
+      const payload = evt.payload as { orderId?: string };
+      if (!payload?.orderId) {
+        invalidIds.push(evt.id);
+        continue;
+      }
+      validJobs.push({
+        evtId: evt.id,
+        name: 'assign-rider',
+        data: {
           orderId: payload.orderId,
           attemptNumber: 1,
           radiusKm: env.DISPATCH_RADIUS_KM,
           outboxEventId: evt.id,
-        });
-
-        await prisma.outboxEvent.update({
-          where: { id: evt.id },
-          data: {
-            status: 'PUBLISHED',
-            publishedAt: new Date(),
-            attempts: { increment: 1 },
-          },
-        });
-        published += 1;
-      } catch (err) {
-        await prisma.outboxEvent.update({
-          where: { id: evt.id },
-          data: {
-            attempts: { increment: 1 },
-            lastError: err instanceof Error ? err.message : String(err),
-            ...(evt.attempts >= 5 ? { status: 'FAILED' } : {}),
-          },
-        });
-      }
+        },
+        opts: {
+          jobId: `dispatch-${payload.orderId}-attempt-1`,
+        },
+      });
     }
-    return published;
+
+    if (invalidIds.length > 0) {
+      await prisma.outboxEvent.updateMany({
+        where: { id: { in: invalidIds } },
+        data: { status: 'FAILED', lastError: 'Missing orderId in outbox payload' },
+      });
+    }
+
+    if (validJobs.length === 0) return 0;
+
+    const queue = getDispatchQueue();
+    await queue.addBulk(
+      validJobs.map((j) => ({
+        name: j.name,
+        data: j.data,
+        opts: j.opts,
+      }))
+    );
+
+    const publishedIds = validJobs.map((j) => j.evtId);
+    await prisma.outboxEvent.updateMany({
+      where: { id: { in: publishedIds }, status: 'PENDING' },
+      data: {
+        status: 'PUBLISHED',
+        publishedAt: new Date(),
+        attempts: { increment: 1 },
+      },
+    });
+
+    return publishedIds.length;
+  } catch (err) {
+    logger.warn('outbox_batch_relay_failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return 0;
   } finally {
     isRelayingOutbox = false;
   }

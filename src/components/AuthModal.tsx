@@ -9,6 +9,7 @@ interface AuthModalProps {
   open: boolean;
   initialMode: 'login' | 'register';
   initialRole: UserRole;
+  emailConfigured?: boolean;
   onClose: () => void;
   onAuthenticated: (token: string, user: AuthUser) => void;
 }
@@ -17,6 +18,7 @@ export function AuthModal({
   open,
   initialMode,
   initialRole,
+  emailConfigured = true,
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
@@ -60,6 +62,10 @@ export function AuthModal({
   };
 
   const requestResetCode = async () => {
+    if (!emailConfigured) {
+      setError('Password reset via email is disabled because no email provider is configured on this server.');
+      return;
+    }
     setError(null);
     setNotice(null);
     setLoading(true);
@@ -375,10 +381,12 @@ export function AuthModal({
                 {mode === 'login' && (
                   <button
                     type="button"
+                    disabled={!emailConfigured}
+                    title={emailConfigured ? 'Reset password via email verification code' : 'Email delivery not configured on this server'}
                     onClick={() => switchMode('forgot')}
-                    className="text-[11px] font-medium text-tomato-600 dark:text-tomato-400 hover:underline"
+                    className="text-[11px] font-medium text-tomato-600 dark:text-tomato-400 hover:underline disabled:opacity-45 disabled:no-underline disabled:cursor-not-allowed"
                   >
-                    Forgot password?
+                    {emailConfigured ? 'Forgot password?' : 'Reset unavailable (no SMTP)'}
                   </button>
                 )}
               </div>
@@ -426,9 +434,15 @@ export function AuthModal({
             </div>
           )}
 
+          {mode === 'forgot' && !emailConfigured && (
+            <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+              Email delivery is not configured on this server. Sign in and registration remain active without email setup.
+            </div>
+          )}
+
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || ((mode === 'forgot' || mode === 'reset') && !emailConfigured)}
             className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-tomato-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-tomato-600 disabled:opacity-60 transition-colors"
           >
             {loading && <Loader2 className="h-4 w-4 animate-spin" />}

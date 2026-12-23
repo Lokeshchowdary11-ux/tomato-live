@@ -61,8 +61,13 @@ authRouter.post(
       const adminCount = await prisma.user.count({ where: { role: 'ADMIN' } });
       const suppliedKey = req.headers['x-admin-bootstrap-key'];
       const keyValid =
-        env.ADMIN_BOOTSTRAP_KEY.length > 0 && suppliedKey === env.ADMIN_BOOTSTRAP_KEY;
-      if (adminCount > 0 && !keyValid) {
+        env.ADMIN_BOOTSTRAP_KEY.length > 0 &&
+        typeof suppliedKey === 'string' &&
+        crypto.timingSafeEqual(
+          crypto.createHash('sha256').update(suppliedKey, 'utf8').digest(),
+          crypto.createHash('sha256').update(env.ADMIN_BOOTSTRAP_KEY, 'utf8').digest()
+        );
+      if ((adminCount > 0 || (env.NODE_ENV === 'production' && env.ADMIN_BOOTSTRAP_KEY.length > 0)) && !keyValid) {
         throw new AppError(
           403,
           'ADMIN_REGISTRATION_RESTRICTED',

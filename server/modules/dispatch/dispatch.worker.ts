@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Worker, type Job } from 'bullmq';
 import { prisma } from '../../lib/prisma.ts';
 import {
@@ -26,6 +27,20 @@ interface GeoCandidate {
   lastSeenMs: number;
   isOnline: boolean;
 }
+
+interface EligibleRiderRow {
+  id: string;
+  capacity: number;
+  activeOrdersCount: number;
+  pendingOffersCount: number;
+  activeOrderId: string | null;
+  activePickupLat: number | null;
+  activePickupLng: number | null;
+  activeDropLat: number | null;
+  activeDropLng: number | null;
+}
+
+const surgeCache = new Map<string, { openReadyCount: number; expiresAtMs: number }>();
 
 /**
  * Queries Redis GEOSEARCH for riders near (lat, lng) within radiusKm,
@@ -85,20 +100,37 @@ async function findNearbyOnlineRidersFromRedis(
 }
 
 /**
- * Computes simple geographic surge factor (demand-to-available-capacity ratio).
+ * Computes geographic surge factor (demand-to-available-capacity ratio) with a 2-second zone cache
+ * to avoid redundant COUNT(*) queries during burst dispatch.
  */
-async function computeZoneSurgeFactor(lat: number, lng: number, availableCapacity: number): Promise<number> {
-  const openReadyCount = await prisma.order.count({
-    where: {
-      status: 'READY',
-      assignment: null,
-      restaurant: {
-        lat: { gte: lat - 0.05, lte: lat + 0.05 },
-        lng: { gte: lng - 0.05, lte: lng + 0.05 },
-      },
-    },
-  });
+async function computeZoneSurgeFactor(
+  lat: number,
+  lng: number,
+  availableCapacity: number
+): Promise<number> {
   if (availableCapacity <= 0) return 2.0;
+
+  const cellKey = `${lat.toFixed(1)}:${lng.toFixed(1)}`;
+  const nowMs = Date.now();
+  const cached = surgeCache.get(cellKey);
+  let openReadyCount: number;
+
+  if (cached && cached.expiresAtMs > nowMs) {
+    openReadyCount = cached.openReadyCount;
+  } else {
+    openReadyCount = await prisma.order.count({
+      where: {
+        status: 'READY',
+        assignment: null,
+        restaurant: {
+          lat: { gte: lat - 0.05, lte: lat + 0.05 },
+          lng: { gte: lng - 0.05, lte: lng + 0.05 },
+        },
+      },
+    });
+    surgeCache.set(cellKey, { openReadyCount, expiresAtMs: nowMs + 2000 });
+  }
+
   const ratio = openReadyCount / availableCapacity;
   return Number(Math.max(1.0, Math.min(2.5, 1 + Math.max(0, ratio - 0.5) * 0.5)).toFixed(2));
 }
@@ -127,11 +159,21 @@ export async function processDispatchJob(job: Job<DispatchJobData>): Promise<voi
   const radiusKm = job.data.radiusKm ?? env.DISPATCH_RADIUS_KM;
   const excludedIds = new Set(job.data.excludedRiderIds ?? []);
 
+  // Single DB query for order, restaurant coordinates, assignment check, and past/pending offers
   const order = await prisma.order.findUnique({
     where: { id: orderId },
-    include: {
-      restaurant: true,
-      assignment: true,
+    select: {
+      id: true,
+      status: true,
+      readyAt: true,
+      deliveryLat: true,
+      deliveryLng: true,
+      restaurant: { select: { lat: true, lng: true } },
+      assignment: { select: { id: true } },
+      offers: {
+        where: { status: { in: ['PENDING', 'EXPIRED', 'REJECTED'] } },
+        select: { id: true, riderId: true, status: true, expiresAt: true },
+      },
     },
   });
 
@@ -150,14 +192,10 @@ export async function processDispatchJob(job: Job<DispatchJobData>): Promise<voi
     return;
   }
 
-  // Check if there is already a live, unexpired PENDING offer for this order
-  const existingPendingOffer = await prisma.riderOffer.findFirst({
-    where: {
-      orderId,
-      status: 'PENDING',
-      expiresAt: { gt: new Date() },
-    },
-  });
+  const nowMs = Date.now();
+  const existingPendingOffer = order.offers.find(
+    (o) => o.status === 'PENDING' && o.expiresAt.getTime() > nowMs
+  );
   if (existingPendingOffer) {
     logger.info('dispatch_skipped_active_offer_exists', {
       orderId,
@@ -166,87 +204,128 @@ export async function processDispatchJob(job: Job<DispatchJobData>): Promise<voi
     return;
   }
 
+  for (const po of order.offers) {
+    if (po.status === 'EXPIRED' || po.status === 'REJECTED') {
+      excludedIds.add(po.riderId);
+    }
+  }
+
   const nearby = await findNearbyOnlineRidersFromRedis(
     order.restaurant.lat,
     order.restaurant.lng,
     radiusKm
   );
 
-  // Exclude riders who already expired/rejected this order during recent attempts
-  const pastOffers = await prisma.riderOffer.findMany({
-    where: {
-      orderId,
-      status: { in: ['EXPIRED', 'REJECTED'] },
-    },
-    select: { riderId: true },
-  });
-  for (const po of pastOffers) {
-    excludedIds.add(po.riderId);
-  }
-
   const filteredIds = nearby
     .map((c) => c.riderId)
     .filter((id) => !excludedIds.has(id));
 
-  // Authoritative capacity & online check in PostgreSQL
+  // Authoritative capacity & online check in PostgreSQL via single lean parameterized query
   const offlineCutoff = new Date(Date.now() - env.RIDER_OFFLINE_SECONDS * 1000);
-  const eligibleDbRiders = filteredIds.length
-    ? await prisma.rider.findMany({
-        where: {
-          id: { in: filteredIds },
-          isOnline: true,
-          lastSeenAt: { gte: offlineCutoff },
-        },
-        include: {
-          assignments: {
-            where: { releasedAt: null },
-            include: {
-              order: {
-                include: { restaurant: true },
-              },
-            },
-          },
-          offers: {
-            where: {
-              status: 'PENDING',
-              expiresAt: { gt: new Date() },
-            },
-            select: { id: true },
-          },
-        },
-      })
+  const rawRiderRows = filteredIds.length
+    ? await prisma.$queryRaw<EligibleRiderRow[]>`
+        SELECT
+          r."id",
+          r."capacity",
+          r."activeOrdersCount",
+          (
+            SELECT COUNT(*)::int
+            FROM "RiderOffer" ro
+            WHERE ro."riderId" = r."id"
+              AND ro."status" = 'PENDING'
+              AND ro."expiresAt" > NOW()
+          ) AS "pendingOffersCount",
+          ao."id" AS "activeOrderId",
+          arest."lat" AS "activePickupLat",
+          arest."lng" AS "activePickupLng",
+          ao."deliveryLat" AS "activeDropLat",
+          ao."deliveryLng" AS "activeDropLng"
+        FROM "Rider" r
+        LEFT JOIN "RiderAssignment" ra ON ra."riderId" = r."id" AND ra."releasedAt" IS NULL
+        LEFT JOIN "Order" ao ON ao."id" = ra."orderId"
+        LEFT JOIN "Restaurant" arest ON arest."id" = ao."restaurantId"
+        WHERE r."id" = ANY(${filteredIds}::text[])
+          AND r."isOnline" = true
+          AND r."lastSeenAt" >= ${offlineCutoff}
+          AND r."activeOrdersCount" < r."capacity"
+      `
     : [];
+
+  // Deduplicate rows if a rider with capacity > 2 has multiple active assignments
+  const riderMap = new Map<
+    string,
+    {
+      id: string;
+      capacity: number;
+      activeOrdersCount: number;
+      pendingOffersCount: number;
+      activeAssignments: Array<{
+        orderId: string;
+        pickupLat: number;
+        pickupLng: number;
+        dropLat: number;
+        dropLng: number;
+      }>;
+    }
+  >();
+
+  for (const row of rawRiderRows) {
+    let entry = riderMap.get(row.id);
+    if (!entry) {
+      entry = {
+        id: row.id,
+        capacity: row.capacity,
+        activeOrdersCount: row.activeOrdersCount,
+        pendingOffersCount: row.pendingOffersCount,
+        activeAssignments: [],
+      };
+      riderMap.set(row.id, entry);
+    }
+    if (
+      row.activeOrderId &&
+      row.activePickupLat != null &&
+      row.activePickupLng != null &&
+      row.activeDropLat != null &&
+      row.activeDropLng != null
+    ) {
+      entry.activeAssignments.push({
+        orderId: row.activeOrderId,
+        pickupLat: row.activePickupLat,
+        pickupLng: row.activePickupLng,
+        dropLat: row.activeDropLat,
+        dropLng: row.activeDropLng,
+      });
+    }
+  }
 
   const distanceMap = new Map(nearby.map((c) => [c.riderId, c.distanceKm]));
 
-  // Filter strictly by remaining capacity (activeOrdersCount < capacity) and route batch compatibility
-  const rankedCandidates = eligibleDbRiders
-    .filter((rider) => rider.activeOrdersCount < rider.capacity)
+  const rankedCandidates = Array.from(riderMap.values())
     .map((rider) => {
       const distanceKm = distanceMap.get(rider.id) ?? 999;
       let batchOrderId: string | null = null;
       let compatible = true;
 
-      if (rider.activeOrdersCount > 0 && rider.assignments.length > 0) {
-        const active = rider.assignments[0].order;
+      if (rider.activeOrdersCount > 0 && rider.activeAssignments.length > 0) {
+        const active = rider.activeAssignments[0];
         compatible = isBatchCompatible(
-          active.restaurant.lat,
-          active.restaurant.lng,
-          active.deliveryLat,
-          active.deliveryLng,
+          active.pickupLat,
+          active.pickupLng,
+          active.dropLat,
+          active.dropLng,
           order.restaurant.lat,
           order.restaurant.lng,
           order.deliveryLat,
           order.deliveryLng
         );
         if (compatible) {
-          batchOrderId = active.id;
+          batchOrderId = active.orderId;
         }
       }
 
-      // Secondary scoring: penalize riders who already hold active pending offers slightly
+      // Secondary scoring balances nearest proximity with active pending offer fairness
       const effectiveScore =
-        distanceKm + rider.offers.length * 0.4 + rider.activeOrdersCount * 0.25;
+        distanceKm + rider.pendingOffersCount * 0.4 + rider.activeOrdersCount * 0.25;
 
       return {
         rider,
@@ -304,61 +383,80 @@ export async function processDispatchJob(job: Job<DispatchJobData>): Promise<voi
 
   const chosen = rankedCandidates[0];
   const expiresAt = new Date(Date.now() + env.OFFER_TIMEOUT_SECONDS * 1000);
+  const offerId = crypto.randomUUID();
+  const attemptId = crypto.randomUUID();
+  const reasonText = chosen.batchOrderId
+    ? `Batched offer sent to nearest eligible rider (${chosen.distanceKm} km)`
+    : `Offer sent to nearest eligible rider (${chosen.distanceKm} km)`;
 
-  // Atomically verify order is still READY & unassigned before persisting offer
-  const createdOffer = await prisma.$transaction(async (tx) => {
-    const freshOrder = await tx.$queryRaw<Array<{ id: string; status: string }>>`
-      SELECT "id", "status" FROM "Order" WHERE "id" = ${orderId} FOR UPDATE
+  // Atomically lock Order -> expire stale pending offers -> insert RiderOffer & DispatchAttempt in 1 DB RTT
+  let createdOfferId: string | null = null;
+  try {
+    const inserted = await prisma.$queryRaw<Array<{ id: string }>>`
+      WITH locked_order AS (
+        SELECT "id"
+        FROM "Order"
+        WHERE "id" = ${orderId}
+          AND "status" = 'READY'
+        FOR UPDATE
+      ),
+      expire_stale AS (
+        UPDATE "RiderOffer"
+        SET "status" = 'EXPIRED', "respondedAt" = NOW()
+        FROM locked_order
+        WHERE "RiderOffer"."orderId" = locked_order."id"
+          AND "RiderOffer"."status" = 'PENDING'
+          AND "RiderOffer"."expiresAt" <= NOW()
+        RETURNING "RiderOffer"."id"
+      ),
+      guard AS (
+        SELECT lo."id" AS "orderId"
+        FROM locked_order lo
+        WHERE (SELECT COUNT(*) FROM expire_stale) >= 0
+          AND NOT EXISTS (SELECT 1 FROM "RiderAssignment" ra WHERE ra."orderId" = lo."id")
+          AND NOT EXISTS (
+            SELECT 1 FROM "RiderOffer" ro
+            WHERE ro."orderId" = lo."id" AND ro."status" = 'PENDING' AND ro."expiresAt" > NOW()
+          )
+      ),
+      ins_offer AS (
+        INSERT INTO "RiderOffer" (
+          "id", "orderId", "riderId", "status", "distanceKm", "surgeFactor",
+          "attemptNumber", "batchOrderId", "expiresAt", "jobId"
+        )
+        SELECT
+          ${offerId}, g."orderId", ${chosen.rider.id}, 'PENDING'::"OfferStatus",
+          ${chosen.distanceKm}, ${surgeFactor}, ${attemptNumber},
+          ${chosen.batchOrderId}, ${expiresAt}, ${job.id ?? null}
+        FROM guard g
+        RETURNING "id"
+      ),
+      ins_attempt AS (
+        INSERT INTO "DispatchAttempt" (
+          "id", "orderId", "attemptNumber", "radiusKm", "candidatesSeen",
+          "selectedRiderId", "offerId", "status", "latencyMs", "reason", "jobId"
+        )
+        SELECT
+          ${attemptId}, ${orderId}, ${attemptNumber}, ${radiusKm}, ${nearby.length},
+          ${chosen.rider.id}, io."id", 'OFFER_CREATED'::"DispatchAttemptStatus",
+          ${Date.now() - startedAt}, ${reasonText}, ${job.id ?? null}
+        FROM ins_offer io
+      )
+      SELECT "id" FROM ins_offer
     `;
-    if (freshOrder.length === 0 || freshOrder[0].status !== 'READY') {
-      return null;
+    createdOfferId = inserted[0]?.id ?? null;
+  } catch (err) {
+    // Handle partial unique index collision cleanly if a concurrent worker created a PENDING offer first
+    const pgCode = (err as { code?: string; meta?: { code?: string } })?.code ||
+      (err as { meta?: { code?: string } })?.meta?.code;
+    if (pgCode === 'P2002' || pgCode === '23505') {
+      logger.info('dispatch_concurrent_offer_deduped', { orderId, jobId: job.id });
+      return;
     }
-    const existingAssign = await tx.riderAssignment.findUnique({ where: { orderId } });
-    if (existingAssign) {
-      return null;
-    }
-    const activePending = await tx.riderOffer.findFirst({
-      where: { orderId, status: 'PENDING', expiresAt: { gt: new Date() } },
-    });
-    if (activePending) {
-      return null;
-    }
+    throw err;
+  }
 
-    const offer = await tx.riderOffer.create({
-      data: {
-        orderId,
-        riderId: chosen.rider.id,
-        status: 'PENDING',
-        distanceKm: chosen.distanceKm,
-        surgeFactor,
-        attemptNumber,
-        batchOrderId: chosen.batchOrderId,
-        expiresAt,
-        jobId: job.id ?? null,
-      },
-    });
-
-    await tx.dispatchAttempt.create({
-      data: {
-        orderId,
-        attemptNumber,
-        radiusKm,
-        candidatesSeen: nearby.length,
-        selectedRiderId: chosen.rider.id,
-        offerId: offer.id,
-        status: 'OFFER_CREATED',
-        latencyMs: Date.now() - startedAt,
-        reason: chosen.batchOrderId
-          ? `Batched offer sent to nearest eligible rider (${chosen.distanceKm} km)`
-          : `Offer sent to nearest eligible rider (${chosen.distanceKm} km)`,
-        jobId: job.id ?? null,
-      },
-    });
-
-    return offer;
-  }, { maxWait: 15000, timeout: 30000 });
-
-  if (!createdOffer) {
+  if (!createdOfferId) {
     return;
   }
 
@@ -366,28 +464,33 @@ export async function processDispatchJob(job: Job<DispatchJobData>): Promise<voi
   metrics.inc('dispatch_offers_created_total');
   metrics.observeDispatchLatency(dispatchLatencyMs);
 
-  // Schedule durable delayed expiry job in BullMQ (never relies solely on in-memory setTimeout)
-  await enqueueOfferExpiryJob(
-    {
-      offerId: createdOffer.id,
-      orderId,
-      riderId: chosen.rider.id,
-      attemptNumber,
-    },
-    env.OFFER_TIMEOUT_SECONDS
-  );
-
-  await publishTrackingEvent(orderId, 'status', {
-    order_id: orderId,
-    status: 'READY',
-    offer_id: createdOffer.id,
-    offer_expires_at: expiresAt.toISOString(),
-    updated_at: new Date().toISOString(),
-  });
+  // Schedule durable delayed expiry job, clear empty-offer cache, & publish SSE event concurrently
+  const redisClient = getRedis();
+  await Promise.all([
+    enqueueOfferExpiryJob(
+      {
+        offerId: createdOfferId,
+        orderId,
+        riderId: chosen.rider.id,
+        attemptNumber,
+      },
+      env.OFFER_TIMEOUT_SECONDS
+    ),
+    publishTrackingEvent(orderId, 'status', {
+      order_id: orderId,
+      status: 'READY',
+      offer_id: createdOfferId,
+      offer_expires_at: expiresAt.toISOString(),
+      updated_at: new Date().toISOString(),
+    }),
+    ensureRedisConnected(redisClient).then((ok) =>
+      ok ? redisClient.del(`rider:offers_empty:${chosen.rider.id}`).catch(() => {}) : Promise.resolve()
+    ),
+  ]);
 
   logger.info('dispatch_offer_created', {
     orderId,
-    offerId: createdOffer.id,
+    offerId: createdOfferId,
     riderId: chosen.rider.id,
     distanceKm: chosen.distanceKm,
     attemptNumber,
@@ -437,7 +540,7 @@ export async function processOfferExpiryJob(job: Job<OfferExpiryJobData>): Promi
   // Re-dispatch to the next eligible rider if order is still READY & unassigned
   const order = await prisma.order.findUnique({
     where: { id: orderId },
-    include: { assignment: true },
+    select: { status: true, assignment: { select: { id: true } } },
   });
   if (order && order.status === 'READY' && !order.assignment) {
     await enqueueDispatchJob({
@@ -461,7 +564,7 @@ export function startDispatchWorkers(): StartedWorkers {
 
   const dispatchWorker = new Worker<DispatchJobData>(QUEUE_NAMES.dispatch, processDispatchJob, {
     connection,
-    concurrency: 10,
+    concurrency: 20,
   });
 
   const expiryWorker = new Worker<OfferExpiryJobData>(
@@ -469,7 +572,7 @@ export function startDispatchWorkers(): StartedWorkers {
     processOfferExpiryJob,
     {
       connection,
-      concurrency: 10,
+      concurrency: 15,
     }
   );
 
@@ -489,12 +592,12 @@ export function startDispatchWorkers(): StartedWorkers {
     });
   });
 
-  // Poll transactional outbox reliably every 1.5s to guarantee no READY event is ever lost
+  // Poll transactional outbox reliably every 1s as durable fallback for missed immediate dispatches
   const outboxTimer = setInterval(() => {
     relayPendingOutboxEvents().catch((err) => {
       logger.warn('outbox_relay_error', { error: err instanceof Error ? err.message : String(err) });
     });
-  }, 1500);
+  }, 1000);
 
   return {
     dispatchWorker,

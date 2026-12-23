@@ -76,6 +76,14 @@ export async function ensureDatabaseSchema(): Promise<{ ready: boolean; migrated
       migrated = true;
     }
 
+    const dispatchIdxCheck = await prisma.$queryRaw<Array<{ idx: string | null }>>`
+      SELECT to_regclass('public."RiderOffer_orderId_pending_unique"')::text AS "idx"
+    `;
+    if (!dispatchIdxCheck[0]?.idx) {
+      totalExecuted += await applyMigrationFile('0003_dispatch_optimization');
+      migrated = true;
+    }
+
     if (migrated) {
       logger.info('database_schema_bootstrapped', { statementsExecuted: totalExecuted });
     }

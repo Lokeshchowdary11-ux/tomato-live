@@ -41,9 +41,7 @@ async function bootstrap() {
   }
 
   let embeddedWorkers: StartedWorkers | null = null;
-  const runEmbeddedWorker =
-    process.env.EMBEDDED_WORKER === 'true' ||
-    (!isProd && process.env.EMBEDDED_WORKER !== 'false');
+  const runEmbeddedWorker = process.env.EMBEDDED_WORKER !== 'false';
 
   const server = app.listen(env.PORT, '0.0.0.0', () => {
     logger.info('tomato_live_api_started', {

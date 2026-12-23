@@ -4,9 +4,9 @@ WORKDIR /app
 # Install OpenSSL required by Prisma query engine on Alpine
 RUN apk add --no-cache openssl
 
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json* bun.lock* ./
 COPY prisma ./prisma/
-RUN npm install
+RUN npm install --legacy-peer-deps
 
 COPY . .
 RUN npx prisma generate

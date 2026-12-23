@@ -52,12 +52,12 @@ async function authorizeOrderAccess(orderId: string, user: AuthTokenPayload) {
   return order;
 }
 
+type AuthorizedOrderSnapshot = Awaited<ReturnType<typeof authorizeOrderAccess>>;
+
 async function executeSupportTool(
   name: string,
-  orderId: string,
-  user: AuthTokenPayload
+  order: AuthorizedOrderSnapshot
 ): Promise<Record<string, unknown>> {
-  const order = await authorizeOrderAccess(orderId, user);
   const nowMs = Date.now();
 
   const resolveFreshRiderLocation = async () => {
@@ -364,11 +364,11 @@ export async function askSupportAgent(params: {
 }): Promise<SupportAskResult> {
   const { orderId, question, user } = params;
 
-  // Enforce ownership upfront before touching Gemini or tools
-  await authorizeOrderAccess(orderId, user);
+  // Enforce ownership and fetch authoritative order snapshot once per support turn
+  const order = await authorizeOrderAccess(orderId, user);
 
   // Always compute grounded delay classification from live DB state for persistence & fallback
-  const delayData = (await executeSupportTool('classify_delay_reason', orderId, user)) as {
+  const delayData = (await executeSupportTool('classify_delay_reason', order)) as {
     reason_code: DelayReasonCode;
     explanation: string;
     evidence: Record<string, unknown>;
@@ -387,6 +387,7 @@ export async function askSupportAgent(params: {
         input: prompt,
         system_instruction: SYSTEM_INSTRUCTION,
         tools: SUPPORT_TOOLS,
+        generation_config: { thinking_level: 'low' },
         store: true,
       });
 
@@ -401,8 +402,8 @@ export async function askSupportAgent(params: {
         const resultSteps = await Promise.all(
           calls.map(async (call) => {
             toolsUsed.push(call.name);
-            // Always pin tool execution to the authorized orderId so prompt injection cannot pivot to another order
-            const toolOutput = await executeSupportTool(call.name, orderId, user);
+            // Always pin tool execution to the authorized order snapshot so prompt injection cannot pivot
+            const toolOutput = await executeSupportTool(call.name, order);
             return {
               type: 'function_result' as const,
               call_id: call.id,
@@ -418,6 +419,7 @@ export async function askSupportAgent(params: {
           input: resultSteps,
           system_instruction: SYSTEM_INSTRUCTION,
           tools: SUPPORT_TOOLS,
+          generation_config: { thinking_level: 'low' },
           store: true,
         });
       }
@@ -438,11 +440,11 @@ export async function askSupportAgent(params: {
   // Deterministic database-grounded fallback if Gemini API key is missing or unreachable
   if (!finalAnswer) {
     const [statusData, paymentData, riderData, locationData, etaData] = await Promise.all([
-      executeSupportTool('get_order_status', orderId, user),
-      executeSupportTool('get_payment_status', orderId, user),
-      executeSupportTool('get_assigned_rider', orderId, user),
-      executeSupportTool('get_latest_rider_location', orderId, user),
-      executeSupportTool('calculate_order_eta', orderId, user),
+      executeSupportTool('get_order_status', order),
+      executeSupportTool('get_payment_status', order),
+      executeSupportTool('get_assigned_rider', order),
+      executeSupportTool('get_latest_rider_location', order),
+      executeSupportTool('calculate_order_eta', order),
     ]);
     toolsUsed.push(
       'get_order_status',

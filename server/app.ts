@@ -9,6 +9,7 @@ import { logger } from './lib/logger.ts';
 import { metrics } from './lib/metrics.ts';
 import { checkPostgresHealth } from './lib/prisma.ts';
 import { checkRedisHealth } from './lib/redis.ts';
+import { isEmailDeliveryConfigured } from './lib/mailer.ts';
 import { openApiSpec } from './openapi.ts';
 import { authRouter } from './modules/auth/auth.routes.ts';
 import { restaurantsRouter } from './modules/restaurants/restaurants.routes.ts';
@@ -96,6 +97,7 @@ export function createApp() {
         postgres,
         redis,
         gemini_configured: Boolean(env.GEMINI_API_KEY),
+        email_configured: isEmailDeliveryConfigured(),
         payment_webhook_configured: Boolean(env.PAYMENT_WEBHOOK_SECRET),
         eval_hooks_enabled: env.ENABLE_EVAL_HOOKS,
       },

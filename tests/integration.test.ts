@@ -31,6 +31,7 @@ describe('Tomato Live Integration Suite', () => {
     expect(openapi.body.paths['/api/orders']).toBeDefined();
     expect(openapi.body.paths['/api/payments/webhook']).toBeDefined();
     expect(openapi.body.paths['/api/eval/actors']).toBeDefined();
+    expect(openapi.body.paths['/api/orders/{id}/track']).toBeDefined();
   });
 
   it('rejects unauthenticated access to protected endpoints', async () => {
@@ -39,11 +40,31 @@ describe('Tomato Live Integration Suite', () => {
     expect(res.body.error?.code).toBe('UNAUTHORIZED');
   });
 
-  it('validates eval actors, idempotent orders, payment HMAC verification, and strict state machine', async (ctx) => {
+  it('validates eval actors, idempotent orders, payment HMAC verification, strict state machine, and capacity release', async (ctx) => {
     if (!infraAvailable) {
-      console.warn('Skipping DB/Redis integration assertions — start docker-compose postgres & redis first.');
+      console.warn('Skipping DB/Redis integration assertions — start postgres & redis first.');
       ctx.skip();
       return;
+    }
+
+    // 0. Admin registration restriction when an admin exists or production bootstrap key is active
+    const adminNoKey = await request(app)
+      .post('/api/auth/register')
+      .send({
+        email: `unauth-admin-${crypto.randomUUID()}@tomatolive.eval`,
+        password: 'Password123!',
+        name: 'Unauthorized Admin',
+        role: 'ADMIN',
+      });
+    expect([201, 403]).toContain(adminNoKey.status);
+
+    // 0b. Optional email forgot-password returns graceful 503 EMAIL_NOT_CONFIGURED when mail vars absent
+    if (!process.env.RESEND_API_KEY && !process.env.SMTP_HOST) {
+      const forgotRes = await request(app)
+        .post('/api/auth/forgot-password')
+        .send({ email: 'missing@tomatolive.eval' });
+      expect(forgotRes.status).toBe(503);
+      expect(forgotRes.body.error?.code).toBe('EMAIL_NOT_CONFIGURED');
     }
 
     const actorsRes = await request(app)
@@ -189,7 +210,7 @@ describe('Tomato Live Integration Suite', () => {
       .send({ status: 'READY' });
     expect(skipRes.status).toBe(409);
 
-    // 10. Legal transition PLACED -> ACCEPTED -> READY
+    // 10. Legal transition PLACED -> ACCEPTED -> READY & reject illegal backwards transition
     const accepted = await request(app)
       .post(`/api/orders/${orderId}/status`)
       .set('Authorization', `Bearer ${rest.token}`)
@@ -203,6 +224,12 @@ describe('Tomato Live Integration Suite', () => {
       .send({ status: 'READY' });
     expect(ready.status).toBe(200);
     expect(ready.body.status).toBe('READY');
+
+    const reversed = await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set('Authorization', `Bearer ${rest.token}`)
+      .send({ status: 'ACCEPTED' });
+    expect(reversed.status).toBe(409);
 
     // 11. Rider location update & offers endpoint exact contract
     const locRes = await request(app)

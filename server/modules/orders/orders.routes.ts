@@ -8,7 +8,7 @@ import { createRateLimiter } from '../../middleware/rateLimit.ts';
 import { createOrderSchema, updateOrderStatusSchema } from '../../../src/shared/validation.ts';
 import { canTransitionOrder, calculateDeliveryEta } from '../../../src/shared/types.ts';
 import { publishTrackingEvent } from '../../lib/redis.ts';
-import { relayPendingOutboxEvents } from '../dispatch/dispatch.queue.ts';
+import { triggerImmediateDispatchFromOutbox } from '../dispatch/dispatch.queue.ts';
 import { metrics } from '../../lib/metrics.ts';
 import { env } from '../../config/env.ts';
 import { getFreshRiderLocation } from '../tracking/tracking.helper.ts';
@@ -193,11 +193,23 @@ ordersRouter.post(
       throw new AppError(422, 'RESTAURANT_ID_REQUIRED', 'restaurant_id is required');
     }
 
-    const [customer, restaurant] = await Promise.all([
+    const [customer, restaurant, existingKey] = await Promise.all([
       prisma.customer.findUnique({ where: { id: customerId } }),
       prisma.restaurant.findUnique({
         where: { id: restaurantId },
         include: { menuItems: true },
+      }),
+      prisma.orderIdempotencyKey.findUnique({
+        where: { customerId_key: { customerId, key: idempotencyKey } },
+        include: {
+          order: {
+            include: {
+              restaurant: { select: { name: true } },
+              items: true,
+              assignment: true,
+            },
+          },
+        },
       }),
     ]);
     if (!customer) {
@@ -292,8 +304,20 @@ ordersRouter.post(
       .update(JSON.stringify(canonicalPayload))
       .digest('hex');
 
-    const returnExistingOrConflict = async () => {
-      const existingKey = await prisma.orderIdempotencyKey.findUnique({
+    if (existingKey) {
+      if (existingKey.payloadHash !== payloadHash) {
+        throw new AppError(
+          409,
+          'IDEMPOTENCY_CONFLICT',
+          'Idempotency-Key was already used with a different request payload'
+        );
+      }
+      res.status(200).json(serializeOrder(existingKey.order));
+      return;
+    }
+
+    const fetchExistingOnRace = async () => {
+      const winner = await prisma.orderIdempotencyKey.findUnique({
         where: { customerId_key: { customerId, key: idempotencyKey } },
         include: {
           order: {
@@ -305,86 +329,77 @@ ordersRouter.post(
           },
         },
       });
-      if (!existingKey) return null;
-      if (existingKey.payloadHash !== payloadHash) {
+      if (!winner) return null;
+      if (winner.payloadHash !== payloadHash) {
         throw new AppError(
           409,
           'IDEMPOTENCY_CONFLICT',
           'Idempotency-Key was already used with a different request payload'
         );
       }
-      return existingKey.order;
+      return winner.order;
     };
 
-    // Fast path check before opening write transaction
-    const preExisting = await returnExistingOrConflict();
-    if (preExisting) {
-      res.status(200).json(serializeOrder(preExisting));
-      return;
-    }
+    const orderId = crypto.randomUUID();
+    const now = new Date();
+    const itemsWithIds = normalizedItems.map((i) => ({
+      id: crypto.randomUUID(),
+      menuItemId: i.menuItemId,
+      name: i.name,
+      quantity: i.quantity,
+      unitPrice: Number(i.unitPrice.toFixed(2)),
+    }));
+    const itemsJson = JSON.stringify(itemsWithIds);
+    const historyId = crypto.randomUUID();
+    const paymentId = crypto.randomUUID();
+    const idemId = crypto.randomUUID();
 
-    let createdOrder;
     try {
-      createdOrder = await prisma.$transaction(async (tx) => {
-        const order = await tx.order.create({
-          data: {
-            customerId,
-            restaurantId,
-            status: OrderStatus.PLACED,
-            paymentStatus: 'PENDING',
-            total: computedTotal,
-            deliveryLat,
-            deliveryLng,
-            deliveryAddress,
-            notes: parsed.notes,
-            items: {
-              create: normalizedItems.map((i) => ({
-                menuItemId: i.menuItemId,
-                name: i.name,
-                quantity: i.quantity,
-                unitPrice: i.unitPrice,
-              })),
-            },
-            history: {
-              create: {
-                fromStatus: null,
-                toStatus: OrderStatus.PLACED,
-                actorUserId: user.sub,
-                actorRole: user.role,
-                reason: 'Order placed by customer',
-              },
-            },
-            payment: {
-              create: {
-                amount: computedTotal,
-                currency: 'INR',
-                status: 'PENDING',
-              },
-            },
-          },
-          include: {
-            restaurant: { select: { name: true } },
-            items: true,
-            assignment: true,
-          },
-        });
-
-        await tx.orderIdempotencyKey.create({
-          data: {
-            customerId,
-            key: idempotencyKey,
-            payloadHash,
-            orderId: order.id,
-          },
-        });
-
-        return order;
-      }, { maxWait: 15000, timeout: 30000 });
+      // Single-RTT atomic PostgreSQL CTE (Order + Items + History + Payment + IdempotencyKey)
+      await prisma.$executeRaw`
+        WITH ins_order AS (
+          INSERT INTO "Order" (
+            "id", "customerId", "restaurantId", "status", "paymentStatus",
+            "total", "deliveryLat", "deliveryLng", "deliveryAddress", "notes",
+            "placedAt", "createdAt", "updatedAt"
+          )
+          VALUES (
+            ${orderId}, ${customerId}, ${restaurantId}, 'PLACED'::"OrderStatus", 'PENDING'::"PaymentStatus",
+            ${computedTotal}, ${deliveryLat}, ${deliveryLng}, ${deliveryAddress}, ${parsed.notes ?? null},
+            ${now}, ${now}, ${now}
+          )
+          RETURNING "id"
+        ),
+        ins_items AS (
+          INSERT INTO "OrderItem" ("id", "orderId", "menuItemId", "name", "quantity", "unitPrice")
+          SELECT x."id", o."id", x."menuItemId", x."name", x."quantity", x."unitPrice"
+          FROM ins_order o
+          CROSS JOIN jsonb_to_recordset(${itemsJson}::jsonb) AS x(
+            "id" text, "menuItemId" text, "name" text, "quantity" int, "unitPrice" numeric
+          )
+        ),
+        ins_history AS (
+          INSERT INTO "OrderStatusHistory" (
+            "id", "orderId", "fromStatus", "toStatus", "actorUserId", "actorRole", "reason", "createdAt"
+          )
+          SELECT ${historyId}, o."id", NULL, 'PLACED'::"OrderStatus", ${user.sub}, ${user.role}::"UserRole", 'Order placed by customer', ${now}
+          FROM ins_order o
+        ),
+        ins_payment AS (
+          INSERT INTO "Payment" ("id", "orderId", "amount", "currency", "status", "createdAt", "updatedAt")
+          SELECT ${paymentId}, o."id", ${computedTotal}, 'INR', 'PENDING'::"PaymentStatus", ${now}, ${now}
+          FROM ins_order o
+        )
+        INSERT INTO "OrderIdempotencyKey" ("id", "customerId", "key", "payloadHash", "orderId", "createdAt")
+        SELECT ${idemId}, ${customerId}, ${idempotencyKey}, ${payloadHash}, o."id", ${now}
+        FROM ins_order o
+      `;
     } catch (err) {
       // Concurrent race on unique (customerId, key): return original or 409 conflict
-      const maybePrisma = err as { code?: string };
-      if (maybePrisma?.code === 'P2002') {
-        const winner = await returnExistingOrConflict();
+      const pgCode = (err as { code?: string; meta?: { code?: string } })?.code ||
+        (err as { meta?: { code?: string } })?.meta?.code;
+      if (pgCode === 'P2002' || pgCode === '23505') {
+        const winner = await fetchExistingOnRace();
         if (winner) {
           res.status(200).json(serializeOrder(winner));
           return;
@@ -392,6 +407,29 @@ ordersRouter.post(
       }
       throw err;
     }
+
+    const createdOrder = {
+      id: orderId,
+      status: OrderStatus.PLACED,
+      total: computedTotal,
+      paymentStatus: 'PENDING',
+      customerId,
+      restaurantId,
+      restaurant: { name: restaurant.name },
+      deliveryLat,
+      deliveryLng,
+      deliveryAddress,
+      notes: parsed.notes ?? null,
+      cancellationReason: null,
+      placedAt: now,
+      acceptedAt: null,
+      readyAt: null,
+      pickedUpAt: null,
+      deliveredAt: null,
+      cancelledAt: null,
+      items: itemsWithIds,
+      assignment: null,
+    };
 
     metrics.inc('orders_created_total');
     await publishTrackingEvent(createdOrder.id, 'status', {
@@ -405,7 +443,7 @@ ordersRouter.post(
       lng: null,
       eta_seconds: null,
       distance_remaining_km: null,
-      updated_at: new Date().toISOString(),
+      updated_at: now.toISOString(),
     });
 
     res.status(201).json(serializeOrder(createdOrder));
@@ -618,9 +656,38 @@ ordersRouter.post(
         });
       }
 
+      const outboxEventId = targetStatus === 'READY' ? crypto.randomUUID() : null;
       const updatedOrder = await tx.order.update({
         where: { id: orderId },
-        data: updateData,
+        data: {
+          ...updateData,
+          history: {
+            create: {
+              fromStatus: orderRow.status,
+              toStatus: targetStatus,
+              actorUserId: user.sub,
+              actorRole: user.role,
+              reason: parsed.reason || `Transitioned to ${targetStatus}`,
+            },
+          },
+          ...(outboxEventId
+            ? {
+                outboxEvents: {
+                  create: {
+                    id: outboxEventId,
+                    aggregate: 'ORDER',
+                    eventType: 'ORDER_READY_FOR_DISPATCH',
+                    payload: {
+                      orderId,
+                      restaurantId: orderRow.restaurantId,
+                      readyAt: now.toISOString(),
+                    },
+                    status: 'PENDING',
+                  },
+                },
+              }
+            : {}),
+        },
         include: {
           restaurant: { select: { name: true, lat: true, lng: true } },
           items: true,
@@ -632,43 +699,14 @@ ordersRouter.post(
         },
       });
 
-      await tx.orderStatusHistory.create({
-        data: {
-          orderId,
-          fromStatus: orderRow.status,
-          toStatus: targetStatus,
-          actorUserId: user.sub,
-          actorRole: user.role,
-          reason: parsed.reason || `Transitioned to ${targetStatus}`,
-        },
-      });
-
-      // Transactional outbox event when order becomes READY (never dispatch synchronously in HTTP handler!)
-      let queuedOutbox = false;
-      if (targetStatus === 'READY') {
-        await tx.outboxEvent.create({
-          data: {
-            orderId,
-            aggregate: 'ORDER',
-            eventType: 'ORDER_READY_FOR_DISPATCH',
-            payload: {
-              orderId,
-              restaurantId: orderRow.restaurantId,
-              readyAt: now.toISOString(),
-            },
-            status: 'PENDING',
-          },
-        });
-        queuedOutbox = true;
-      }
-
-      return { updatedOrder, releasedCapacity, queuedOutbox };
+      return { updatedOrder, releasedCapacity, outboxEventId };
     }, { maxWait: 15000, timeout: 30000 });
 
-    // Trigger non-blocking outbox relay hint (separate worker also polls reliably)
-    if (txResult.queuedOutbox) {
+    // Trigger immediate non-blocking dispatch after committing READY + OutboxEvent
+    if (txResult.outboxEventId) {
+      const evtId = txResult.outboxEventId;
       setImmediate(() => {
-        relayPendingOutboxEvents().catch(() => {});
+        triggerImmediateDispatchFromOutbox(orderId, evtId).catch(() => {});
       });
     }
 
