@@ -36,20 +36,43 @@ function createPinIcon(kind: MapPin['kind']) {
   });
 }
 
+type LeafletInternalMap = L.Map & {
+  _mapPane?: HTMLElement;
+  _loaded?: boolean;
+  _animatingZoom?: boolean;
+  _onZoomTransitionEnd?: (...args: unknown[]) => void;
+};
+
 export function LiveMap({ center, zoom = 13, pins, orderStatus, className = 'h-80 w-full', onMapClick }: LiveMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
+  const mapRef = useRef<LeafletInternalMap | null>(null);
   const markersRef = useRef<L.LayerGroup | null>(null);
   const routeLineRef = useRef<L.Polyline | null>(null);
+  const onMapClickRef = useRef(onMapClick);
+
+  useEffect(() => {
+    onMapClickRef.current = onMapClick;
+  }, [onMapClick]);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
+    let disposed = false;
     const map = L.map(containerRef.current, {
       center,
       zoom,
       zoomControl: true,
-    });
+    }) as LeafletInternalMap;
+
+    // Leaflet schedules _onZoomTransitionEnd via transitionend/setTimeout without cancelling it in remove().
+    // Guarding it prevents "Cannot read properties of undefined (reading '_leaflet_pos')" on unmount/StrictMode.
+    const originalOnZoomTransitionEnd = map._onZoomTransitionEnd?.bind(map);
+    if (originalOnZoomTransitionEnd) {
+      map._onZoomTransitionEnd = (...args: unknown[]) => {
+        if (disposed || !map._mapPane || !map._loaded) return;
+        originalOnZoomTransitionEnd(...args);
+      };
+    }
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
@@ -59,24 +82,28 @@ export function LiveMap({ center, zoom = 13, pins, orderStatus, className = 'h-8
     markersRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
-    if (onMapClick) {
-      map.on('click', (evt) => {
-        onMapClick(Number(evt.latlng.lat.toFixed(6)), Number(evt.latlng.lng.toFixed(6)));
-      });
-    }
+    map.on('click', (evt) => {
+      if (onMapClickRef.current) {
+        onMapClickRef.current(Number(evt.latlng.lat.toFixed(6)), Number(evt.latlng.lng.toFixed(6)));
+      }
+    });
 
     return () => {
-      map.remove();
+      disposed = true;
       mapRef.current = null;
       markersRef.current = null;
       routeLineRef.current = null;
+      map._animatingZoom = false;
+      map.stop();
+      map.off();
+      map.remove();
     };
   }, []);
 
   useEffect(() => {
     const map = mapRef.current;
     const layer = markersRef.current;
-    if (!map || !layer) return;
+    if (!map || !layer || !map._mapPane || !map._loaded) return;
 
     layer.clearLayers();
     if (routeLineRef.current) {
@@ -140,9 +167,9 @@ export function LiveMap({ center, zoom = 13, pins, orderStatus, className = 'h-8
 
     if (latLngs.length >= 2) {
       const bounds = L.latLngBounds(latLngs);
-      map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
+      map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15, animate: false });
     } else if (latLngs.length === 1) {
-      map.setView(latLngs[0], zoom);
+      map.setView(latLngs[0], zoom, { animate: false });
     }
   }, [pins, zoom, orderStatus]);
 
