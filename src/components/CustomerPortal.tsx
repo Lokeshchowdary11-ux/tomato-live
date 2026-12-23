@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ShoppingBag,
   Send,
@@ -59,6 +59,14 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
   const [supportMessages, setSupportMessages] = useState<
     Array<{ role: 'user' | 'assistant'; text: string; meta?: string }>
   >([]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -68,6 +76,7 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
         apiRequest<{ restaurants: RestaurantDTO[] }>('/api/restaurants'),
         apiRequest<{ orders: OrderSummary[] }>('/api/orders', { token }),
       ]);
+      if (!mountedRef.current) return;
       const withMenus = restRes.restaurants.filter((r) => r.menuItems.length > 0);
       const visibleRestaurants = withMenus.length > 0 ? withMenus : restRes.restaurants;
       setRestaurants(visibleRestaurants);
@@ -79,9 +88,10 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
         setActiveOrderId(ordersRes.orders[0].id);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setLoadError(err instanceof ApiClientError ? err.message : 'Unable to load customer data');
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [token, selectedRestId, activeOrderId]);
 
@@ -97,12 +107,14 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
       return;
     }
 
+    let active = true;
     setTrackState('connecting');
     const source = new EventSource(
       apiUrl(`/api/orders/${encodeURIComponent(activeOrderId)}/track?token=${encodeURIComponent(token)}`)
     );
 
     const handlePayload = (event: MessageEvent) => {
+      if (!active) return;
       try {
         const parsed = JSON.parse(event.data) as TrackingEventPayload & { payment_status?: string };
         if (parsed.order_id && parsed.order_id !== activeOrderId) return;
@@ -147,14 +159,14 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
     };
 
     const handleHeartbeat = () => {
-      setTrackState('live');
+      if (active) setTrackState('live');
     };
 
     source.onopen = () => {
-      setTrackState('live');
+      if (active) setTrackState('live');
     };
     source.onerror = () => {
-      setTrackState('reconnecting');
+      if (active) setTrackState('reconnecting');
     };
 
     source.addEventListener('snapshot', handlePayload);
@@ -165,8 +177,9 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
     source.addEventListener('heartbeat', handleHeartbeat);
 
     return () => {
+      active = false;
       source.close();
-      setTrackState('idle');
+      if (mountedRef.current) setTrackState('idle');
     };
   }, [activeOrderId, token]);
 

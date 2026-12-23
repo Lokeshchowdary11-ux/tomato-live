@@ -1,5 +1,12 @@
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
+import {
+  bindSafeZoomTransition,
+  disposeLeafletMap,
+  type LeafletLifecycleTarget,
+} from '../lib/leafletLifecycle';
+
+export { bindSafeZoomTransition, disposeLeafletMap, type LeafletLifecycleTarget };
 
 export interface MapPin {
   id: string;
@@ -55,24 +62,24 @@ export function LiveMap({ center, zoom = 13, pins, orderStatus, className = 'h-8
   }, [onMapClick]);
 
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
+    const container = containerRef.current as (HTMLDivElement & { _leaflet_id?: number }) | null;
+    if (!container || mapRef.current) return;
+    // Prevent duplicate map initialization if a stale _leaflet_id remains on the container node
+    if (container._leaflet_id != null) {
+      delete container._leaflet_id;
+    }
 
-    let disposed = false;
-    const map = L.map(containerRef.current, {
-      center,
+    const safeCenter: [number, number] =
+      Number.isFinite(center[0]) && Number.isFinite(center[1]) ? center : [16.3067, 80.4365];
+
+    const lifecycleState = { disposed: false };
+    const map = L.map(container, {
+      center: safeCenter,
       zoom,
       zoomControl: true,
     }) as LeafletInternalMap;
 
-    // Leaflet schedules _onZoomTransitionEnd via transitionend/setTimeout without cancelling it in remove().
-    // Guarding it prevents "Cannot read properties of undefined (reading '_leaflet_pos')" on unmount/StrictMode.
-    const originalOnZoomTransitionEnd = map._onZoomTransitionEnd?.bind(map);
-    if (originalOnZoomTransitionEnd) {
-      map._onZoomTransitionEnd = (...args: unknown[]) => {
-        if (disposed || !map._mapPane || !map._loaded) return;
-        originalOnZoomTransitionEnd(...args);
-      };
-    }
+    bindSafeZoomTransition(map, () => lifecycleState.disposed);
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap contributors',
@@ -89,14 +96,10 @@ export function LiveMap({ center, zoom = 13, pins, orderStatus, className = 'h-8
     });
 
     return () => {
-      disposed = true;
       mapRef.current = null;
       markersRef.current = null;
       routeLineRef.current = null;
-      map._animatingZoom = false;
-      map.stop();
-      map.off();
-      map.remove();
+      disposeLeafletMap(map, lifecycleState);
     };
   }, []);
 
@@ -107,7 +110,11 @@ export function LiveMap({ center, zoom = 13, pins, orderStatus, className = 'h-8
 
     layer.clearLayers();
     if (routeLineRef.current) {
-      routeLineRef.current.remove();
+      try {
+        routeLineRef.current.remove();
+      } catch {
+        // Ignore teardown race
+      }
       routeLineRef.current = null;
     }
 
@@ -165,11 +172,17 @@ export function LiveMap({ center, zoom = 13, pins, orderStatus, className = 'h-8
       }
     }
 
-    if (latLngs.length >= 2) {
-      const bounds = L.latLngBounds(latLngs);
-      map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15, animate: false });
-    } else if (latLngs.length === 1) {
-      map.setView(latLngs[0], zoom, { animate: false });
+    try {
+      if (latLngs.length >= 2) {
+        const bounds = L.latLngBounds(latLngs);
+        if (bounds.isValid()) {
+          map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15, animate: false });
+        }
+      } else if (latLngs.length === 1) {
+        map.setView(latLngs[0], zoom, { animate: false });
+      }
+    } catch {
+      // Ignore viewport updates racing with map teardown
     }
   }, [pins, zoom, orderStatus]);
 

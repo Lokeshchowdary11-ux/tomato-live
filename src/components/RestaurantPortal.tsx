@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, CheckCircle2, Clock, PackageCheck } from 'lucide-react';
 import { apiRequest, ApiClientError, type AuthUser } from '../lib/api.ts';
 import { formatCurrency, type OrderSummary } from '../shared/types.ts';
@@ -15,6 +15,14 @@ export function RestaurantPortal({ token, user, onToast }: RestaurantPortalProps
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const restaurantId = user.restaurant_id;
 
@@ -31,11 +39,13 @@ export function RestaurantPortal({ token, user, onToast }: RestaurantPortalProps
         `/api/restaurants/${encodeURIComponent(restaurantId)}/orders`,
         { token }
       );
+      if (!mountedRef.current) return;
       setOrders(res.orders);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof ApiClientError ? err.message : 'Unable to fetch restaurant orders');
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [restaurantId, token]);
 

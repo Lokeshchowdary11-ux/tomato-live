@@ -3,7 +3,13 @@ import type { DelayReasonCode } from '@prisma/client';
 import { prisma } from '../../lib/prisma.ts';
 import { env } from '../../config/env.ts';
 import { AppError } from '../../lib/errors.ts';
-import { ensureRedisConnected, getRedis, REDIS_KEYS } from '../../lib/redis.ts';
+import {
+  ensureRedisConnected,
+  getRedis,
+  isRedisQuotaError,
+  markRedisQuotaExceeded,
+  REDIS_KEYS,
+} from '../../lib/redis.ts';
 import { calculateDeliveryEta } from '../../../src/shared/types.ts';
 import type { AuthTokenPayload } from '../../middleware/auth.ts';
 import { logger } from '../../lib/logger.ts';
@@ -68,17 +74,23 @@ async function executeSupportTool(
 
     const redis = getRedis();
     if (await ensureRedisConnected(redis)) {
-      const meta = await redis.hgetall(REDIS_KEYS.riderMeta(order.assignment.rider.id));
-      if (meta.lat && meta.lng) {
-        const pLat = Number(meta.lat);
-        const pLng = Number(meta.lng);
-        if (Number.isFinite(pLat) && Number.isFinite(pLng)) {
-          lat = pLat;
-          lng = pLng;
+      try {
+        const meta = await redis.hgetall(REDIS_KEYS.riderMeta(order.assignment.rider.id));
+        if (meta.lat && meta.lng) {
+          const pLat = Number(meta.lat);
+          const pLng = Number(meta.lng);
+          if (Number.isFinite(pLat) && Number.isFinite(pLng)) {
+            lat = pLat;
+            lng = pLng;
+          }
         }
-      }
-      if (meta.lastSeenMs) {
-        lastSeenMs = Math.max(lastSeenMs, Number(meta.lastSeenMs));
+        if (meta.lastSeenMs) {
+          lastSeenMs = Math.max(lastSeenMs, Number(meta.lastSeenMs));
+        }
+      } catch (err) {
+        if (isRedisQuotaError(err)) {
+          markRedisQuotaExceeded('support_location', err instanceof Error ? err.message : String(err));
+        }
       }
     }
 

@@ -106,6 +106,12 @@ async function bootstrap() {
   process.once('SIGTERM', () => void shutdown());
 }
 
+process.on('unhandledRejection', (reason) => {
+  logger.error('unhandled_rejection', {
+    error: reason instanceof Error ? reason.message : String(reason),
+  });
+});
+
 bootstrap().catch((err) => {
   logger.error('server_boot_failed', { error: err instanceof Error ? err.message : String(err) });
   process.exit(1);

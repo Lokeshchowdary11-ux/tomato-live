@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Search, Terminal } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -29,17 +29,27 @@ export function AdminPortal({ token }: AdminPortalProps) {
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const res = await apiRequest<AdminOverviewDTO>('/api/analytics/overview', { token });
+      if (!mountedRef.current) return;
       setData(res);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof ApiClientError ? err.message : 'Unable to fetch operations overview');
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [token]);
 

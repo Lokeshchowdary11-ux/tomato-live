@@ -90,11 +90,24 @@ export function createApp() {
 
   app.get('/ready', async (req, res) => {
     const includeDetails = req.query.details === '1';
-    const [postgres, redis, redisCapabilities] = await Promise.all([
+    const [postgres, rawRedis, redisCapabilities] = await Promise.all([
       checkPostgresHealth(),
       checkRedisHealth(),
       includeDetails ? verifyRedisCapabilities() : Promise.resolve(undefined),
     ]);
+    const capabilitiesFailed = Boolean(
+      redisCapabilities && (!redisCapabilities.luaOk || !redisCapabilities.geoOk)
+    );
+    const redis =
+      capabilitiesFailed && rawRedis.ok
+        ? {
+            ...rawRedis,
+            ok: false,
+            error:
+              redisCapabilities?.errors?.[0] ||
+              'Redis failed required Lua/GEO capability checks',
+          }
+        : rawRedis;
     const ready = postgres.ok && redis.ok;
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ready' : 'degraded',

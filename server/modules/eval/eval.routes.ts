@@ -6,7 +6,13 @@ import { prisma } from '../../lib/prisma.ts';
 import { AppError, asyncHandler } from '../../lib/errors.ts';
 import { hashPassword, signAuthToken } from '../../middleware/auth.ts';
 import { evalActorsSchema } from '../../../src/shared/validation.ts';
-import { ensureRedisConnected, getRedis, REDIS_KEYS } from '../../lib/redis.ts';
+import {
+  ensureRedisConnected,
+  getRedis,
+  isRedisQuotaError,
+  markRedisQuotaExceeded,
+  REDIS_KEYS,
+} from '../../lib/redis.ts';
 
 export const evalRouter = Router();
 
@@ -164,20 +170,30 @@ evalRouter.post(
     const redis = getRedis();
     const ready = await ensureRedisConnected(redis);
     if (ready && createdRiders.length > 0) {
-      const nowMs = Date.now();
-      const pipe = redis.pipeline();
-      for (const r of createdRiders) {
-        pipe.geoadd(REDIS_KEYS.ridersGeo, r.lng, r.lat, r.id);
-        pipe.hset(REDIS_KEYS.riderMeta(r.id), {
-          lat: String(r.lat),
-          lng: String(r.lng),
-          lastSeenMs: String(nowMs),
-          online: '1',
-          capacity: String(r.capacity),
-        });
-        pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, r.id);
+      try {
+        const nowMs = Date.now();
+        const pipe = redis.pipeline();
+        for (const r of createdRiders) {
+          pipe.geoadd(REDIS_KEYS.ridersGeo, r.lng, r.lat, r.id);
+          pipe.hset(REDIS_KEYS.riderMeta(r.id), {
+            lat: String(r.lat),
+            lng: String(r.lng),
+            lastSeenMs: String(nowMs),
+            online: '1',
+            capacity: String(r.capacity),
+          });
+          pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, r.id);
+        }
+        const results = await pipe.exec();
+        const quotaErr = results?.find(([err]) => err && isRedisQuotaError(err))?.[0];
+        if (quotaErr) {
+          markRedisQuotaExceeded('eval_seed_pipeline', quotaErr.message);
+        }
+      } catch (err) {
+        if (isRedisQuotaError(err)) {
+          markRedisQuotaExceeded('eval_seed', err instanceof Error ? err.message : String(err));
+        }
       }
-      await pipe.exec();
     }
 
     res.status(201).json({

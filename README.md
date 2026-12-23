@@ -1,6 +1,6 @@
 # Tomato Live
 
-**Intelligent Food Delivery and Real-Time Dispatch System** — built with React, TypeScript, Tailwind CSS, Express, Prisma ORM, PostgreSQL (Neon or self-hosted), Redis GEO & Pub/Sub (Upstash or self-hosted), BullMQ 6.9.0 asynchronous workers, HMAC-SHA256 payment webhooks, Server-Sent Events (SSE), Leaflet maps, Swagger/OpenAPI 3.0.3, and Gemini AI grounded customer support.
+**Intelligent Food Delivery and Real-Time Dispatch System** — built with React, TypeScript, Tailwind CSS, Express, Prisma ORM, PostgreSQL (Neon or self-hosted), Redis GEO & Pub/Sub (Redis Cloud, Upstash, or self-hosted), BullMQ 6.9.0 asynchronous workers, HMAC-SHA256 payment webhooks, Server-Sent Events (SSE), Leaflet maps, Swagger/OpenAPI 3.0.3, and Gemini AI grounded customer support.
 
 ## Architecture Overview
 
@@ -32,7 +32,7 @@ Services started by `docker-compose.yml`:
 - **postgres**: PostgreSQL 16 with persistent volume `tomato_pg_data`.
 - **redis**: Redis 7 (`--appendonly yes`) with persistent volume `tomato_redis_data`.
 
-### Option 2: Single-Container / Cloud Deployment (Neon PostgreSQL + Upstash Redis)
+### Option 2: Single-Container / Cloud Deployment (Neon PostgreSQL + Redis Cloud / Upstash)
 
 1. Install dependencies (uses `bun.lock` or `npm install --legacy-peer-deps`; automatically runs `prisma generate` via `postinstall`):
    ```bash
@@ -55,7 +55,11 @@ Services started by `docker-compose.yml`:
    NODE_ENV=production npm run worker
    ```
 
-> **Note on Remote Serverless PostgreSQL Latency:** Remote Neon PostgreSQL from external networks incurs ~1,000–1,200 ms RTT per SQL round trip. Dispatch optimizations (pooled connections `connection_limit=50`, 1-RTT atomic order creation CTE, 1-RTT offer creation CTE, Redis `rider:offers_empty` polling cache, `45s` sampled DB GPS persistence, and immediate outbox dispatch) reduced single-order dispatch latency from `15,340 ms` to `7,139 ms` (`POST /api/orders`: `6,032 ms` → `4,058 ms`) with `0` failed requests in 300-order burst testing, while physical WAN RTT still constrains 300-order end-to-end completion within 120 seconds unless PostgreSQL is co-located via `docker-compose.yml`.
+> **Note on Remote Serverless PostgreSQL Latency:** Remote Neon PostgreSQL from external networks incurs ~1,000–1,200 ms RTT per SQL round trip. Single-RTT atomic PostgreSQL CTEs, pooled connections (`connection_limit=60`), shared `PSUBSCRIBE tracking:order:*` SSE fanout, Redis `rider:offers_empty` polling cache, `45s` sampled DB GPS persistence, and immediate outbox dispatch cut order pipeline time by ~3.3× (`20,937 ms` → `6,383 ms`). Physical WAN RTT and Redis provider quota still constrain 300-order end-to-end completion within 120 seconds unless PostgreSQL and Redis are co-located via `docker-compose.yml` (or paired with a non-quota-exhausted Redis Cloud `noeviction` instance).
+
+### Vercel Frontend Proxy Configuration (`vercel.json`)
+
+The live Vercel frontend (`https://tomato-live-mu.vercel.app/`) includes `vercel.json` rewrites forwarding `/api/:path*`, `/health`, `/ready`, `/metrics`, `/openapi.json`, and `/docs` to the persistent backend (`https://tomato-live.ai.studio`), where Express and the embedded BullMQ worker run continuously. To point a custom frontend deployment at a different backend origin, set `VITE_API_BASE_URL` at build time (consumed via `src/lib/api.ts`).
 
 ### Optional Email Configuration (Gmail SMTP or Resend)
 
@@ -86,8 +90,9 @@ RESET_CODE_TTL_MINUTES=10
 | `PORT` | HTTP server port | `3000` |
 | `NODE_ENV` | Runtime mode (`development` or `production`) | `development` |
 | `APP_URL` | Public base URL of the deployment | `http://localhost:3000` |
-| `DATABASE_URL` | PostgreSQL connection string (`connection_limit=50`, `pool_timeout=60`, Neon `sslmode=require` & `pgbouncer=true` auto-normalized) | required |
-| `REDIS_URL` | Redis connection string (`rediss://` auto-normalized for `.upstash.io`) | `redis://localhost:6379` |
+| `DATABASE_URL` | PostgreSQL connection string (`connection_limit=60`, `pool_timeout=60`, Neon `sslmode=require` & `pgbouncer=true` auto-normalized) | required |
+| `REDIS_URL` | Redis connection string supporting `redis://` and `rediss://` (Redis Cloud, self-hosted, or Upstash; TLS auto-enabled for `rediss://` or `REDIS_TLS=true`) | `redis://localhost:6379` |
+| `VITE_API_BASE_URL` | Optional frontend API origin override when not using `vercel.json` rewrites | empty (same-origin) |
 | `JWT_SECRET` | HS256 signing secret (required in production & Docker Compose) | required in prod |
 | `PAYMENT_WEBHOOK_SECRET` | HMAC-SHA256 webhook verification secret (eval test value: `whsec_aiopen_r2_test`) | required in prod |
 | `GEMINI_API_KEY` | Server-side Gemini API key (`gemini-helium`; deterministic DB fallback available) | optional |
@@ -131,4 +136,4 @@ PAYMENT_WEBHOOK_SECRET=<your_secret> npm run mock:payment -- <order_id> <amount>
 
 - `.env*` (except `.env.example`), `.neon`, `*.pem`, `*.key`, `node_modules/`, and `dist/` are excluded via `.gitignore` and `.dockerignore`.
 - No real credentials, Redis tokens, API keys, or webhook secrets are committed anywhere.
-- GitHub Actions CI (`.github/workflows/ci.yml`) provisions PostgreSQL 16 & Redis 7 services, installs via `bun install --frozen-lockfile`, generates Prisma Client, deploys migrations, and runs `lint`, `build`, and `test`.
+- GitHub Actions CI (`.github/workflows/ci.yml`) uses `actions/checkout@v7`, `actions/setup-node@v7` (Node 22), and `oven-sh/setup-bun@v2`, provisions PostgreSQL 16 & Redis 7 services, installs via `bun install --frozen-lockfile`, generates Prisma Client, deploys migrations, and runs `lint`, `build`, and `test` (including `tests/integration.test.ts` and `tests/regression.test.ts`).

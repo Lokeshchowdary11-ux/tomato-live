@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Power, Navigation, RefreshCw, Check, X } from 'lucide-react';
 import {
   apiRequest,
@@ -27,6 +27,15 @@ export function RiderPortal({ token, user, onToast }: RiderPortalProps) {
   const [nowTick, setNowTick] = useState(Date.now());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const pingInFlightRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const riderId = user.rider_id;
 
@@ -42,15 +51,17 @@ export function RiderPortal({ token, user, onToast }: RiderPortalProps) {
         apiRequest<{ rider: RiderProfileDTO }>('/api/riders/me', { token }),
         apiRequest<{ offers: RiderOfferDetail[] }>(`/api/riders/${riderId}/offers/details`, { token }),
       ]);
+      if (!mountedRef.current) return;
       setProfile(meRes.rider);
       setIsOnline(meRes.rider.isOnline);
-      if (meRes.rider.lastLat != null) setLat(meRes.rider.lastLat);
-      if (meRes.rider.lastLng != null) setLng(meRes.rider.lastLng);
+      if (meRes.rider.lastLat != null && Number.isFinite(meRes.rider.lastLat)) setLat(meRes.rider.lastLat);
+      if (meRes.rider.lastLng != null && Number.isFinite(meRes.rider.lastLng)) setLng(meRes.rider.lastLng);
       setOffers(offerRes.offers);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof ApiClientError ? err.message : 'Unable to load rider workspace');
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [riderId, token]);
 
@@ -66,20 +77,29 @@ export function RiderPortal({ token, user, onToast }: RiderPortalProps) {
 
   const sendLocationPing = useCallback(
     async (onlineOverride?: boolean) => {
-      if (!riderId) return;
+      if (!riderId || pingInFlightRef.current) return;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        onToast('error', 'Enter valid latitude (-90 to 90) and longitude (-180 to 180).');
+        return;
+      }
       const targetOnline = onlineOverride ?? isOnline;
+      pingInFlightRef.current = true;
       try {
         await apiRequest(`/api/riders/${riderId}/location`, {
           method: 'POST',
           token,
           body: { lat, lng, is_online: targetOnline },
         });
+        if (!mountedRef.current) return;
         setIsOnline(targetOnline);
         if (onlineOverride !== undefined) {
           onToast('info', targetOnline ? 'You are online and eligible for dispatch.' : 'You are now offline.');
         }
       } catch (err) {
+        if (!mountedRef.current) return;
         onToast('error', err instanceof ApiClientError ? err.message : 'Location update failed');
+      } finally {
+        pingInFlightRef.current = false;
       }
     },
     [riderId, isOnline, lat, lng, token, onToast]

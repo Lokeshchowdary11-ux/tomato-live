@@ -27,7 +27,7 @@ let loggedRedisQuotaOnce = false;
 const REDIS_RETRY_COOLDOWN_MS = 30000;
 const REDIS_QUOTA_COOLDOWN_MS = 300000;
 
-function redactRedisError(message: string): string {
+export function redactRedisError(message: string): string {
   return message
     .replace(/((?:rediss?:)?\/\/[^:\s/]*:)[^@\s]+(@)/gi, '$1[REDACTED]$2')
     .replace(/%22/gi, '"');
@@ -457,6 +457,7 @@ export async function verifyRedisCapabilities(): Promise<{
   luaOk: boolean;
   geoOk: boolean;
   pubsubOk: boolean;
+  errors?: string[];
 }> {
   let provider: 'redis-cloud' | 'upstash' | 'localhost' | 'custom' = 'custom';
   let scheme: 'redis' | 'rediss' | 'unknown' = 'unknown';
@@ -483,13 +484,19 @@ export async function verifyRedisCapabilities(): Promise<{
   let luaOk = false;
   let geoOk = false;
   let pubsubOk = false;
+  const errors: string[] = [];
 
   if (client) {
     try {
       const evalRes = await client.eval('return "LUA_OK"', 0);
       luaOk = evalRes === 'LUA_OK';
-    } catch {
+    } catch (err) {
       luaOk = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isRedisQuotaError(err)) {
+        markRedisQuotaExceeded('verify_lua', msg);
+      }
+      errors.push(`lua: ${redactRedisError(msg)}`);
     }
 
     const probeKey = 'diag:geo:probe';
@@ -508,8 +515,13 @@ export async function verifyRedisCapabilities(): Promise<{
       )) as unknown[];
       geoOk = Array.isArray(geoRes) && geoRes.length > 0;
       await client.del(probeKey).catch(() => {});
-    } catch {
+    } catch (err) {
       geoOk = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isRedisQuotaError(err)) {
+        markRedisQuotaExceeded('verify_geo', msg);
+      }
+      errors.push(`geo: ${redactRedisError(msg)}`);
     }
 
     try {
@@ -522,10 +534,17 @@ export async function verifyRedisCapabilities(): Promise<{
         await publishTrackingEvent(probeOrderId, 'diag_ping', { ok: true });
         await new Promise((r) => setTimeout(r, 250));
         pubsubOk = received;
+      } else {
+        errors.push('pubsub: subscriber unavailable');
       }
       sub.unsubscribe();
-    } catch {
+    } catch (err) {
       pubsubOk = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isRedisQuotaError(err)) {
+        markRedisQuotaExceeded('verify_pubsub', msg);
+      }
+      errors.push(`pubsub: ${redactRedisError(msg)}`);
     }
   }
 
@@ -537,8 +556,13 @@ export async function verifyRedisCapabilities(): Promise<{
     luaOk,
     geoOk,
     pubsubOk,
+    ...(errors.length > 0 ? { errors } : {}),
   };
 }
+
+let lastWriteProbeOkAtMs = 0;
+let lastWriteProbeError: string | null = null;
+const WRITE_PROBE_CACHE_MS = 60_000;
 
 export async function checkRedisHealth(): Promise<{ ok: boolean; latencyMs?: number; error?: string }> {
   if (isRedisQuotaCoolingDown()) {
@@ -559,7 +583,38 @@ export async function checkRedisHealth(): Promise<{ ok: boolean; latencyMs?: num
   const start = Date.now();
   try {
     const pong = await client.ping();
-    return { ok: pong === 'PONG', latencyMs: Date.now() - start };
+    if (pong !== 'PONG') {
+      return { ok: false, latencyMs: Date.now() - start, error: 'Unexpected PING response from Redis' };
+    }
+    // Cached lightweight write probe catches quota-exhausted / read-only Redis servers that still reply PONG to PING
+    const nowMs = Date.now();
+    if (nowMs - lastWriteProbeOkAtMs > WRITE_PROBE_CACHE_MS) {
+      try {
+        await client.set('diag:health:probe', '1', 'EX', 15);
+        lastWriteProbeOkAtMs = nowMs;
+        lastWriteProbeError = null;
+      } catch (probeErr) {
+        const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+        lastWriteProbeOkAtMs = 0;
+        lastWriteProbeError = redactRedisError(msg);
+        if (isRedisQuotaError(probeErr)) {
+          markRedisQuotaExceeded('health_write_probe', msg);
+          return {
+            ok: false,
+            latencyMs: Date.now() - start,
+            error: 'Redis resource limit exceeded; running in degraded PostgreSQL fallback mode',
+          };
+        }
+        return {
+          ok: false,
+          latencyMs: Date.now() - start,
+          error: lastWriteProbeError || 'Redis write probe failed',
+        };
+      }
+    } else if (lastWriteProbeError) {
+      return { ok: false, latencyMs: Date.now() - start, error: lastWriteProbeError };
+    }
+    return { ok: true, latencyMs: Date.now() - start };
   } catch (err) {
     if (isRedisQuotaError(err)) {
       markRedisQuotaExceeded('healthcheck', err instanceof Error ? err.message : String(err));

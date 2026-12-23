@@ -9,6 +9,7 @@ import { RestaurantPortal } from './components/RestaurantPortal.tsx';
 import { RiderPortal } from './components/RiderPortal.tsx';
 import { AdminPortal } from './components/AdminPortal.tsx';
 import { ToastStack, type ToastMessage } from './components/UiPrimitives.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 
 type ViewMode = 'landing' | UserRole;
 
@@ -166,23 +167,25 @@ export default function App() {
       </header>
 
       <main>
-        {view === 'landing' || !user || !token ? (
-          <LandingPage
-            readiness={readiness}
-            onOpenAuth={(mode, role = 'CUSTOMER') =>
-              setAuthModal({ open: true, mode, role })
-            }
-            onOpenDocs={handleOpenDocs}
-          />
-        ) : view === 'CUSTOMER' ? (
-          <CustomerPortal token={token} user={user} onToast={pushToast} />
-        ) : view === 'RESTAURANT' ? (
-          <RestaurantPortal token={token} user={user} onToast={pushToast} />
-        ) : view === 'RIDER' ? (
-          <RiderPortal token={token} user={user} onToast={pushToast} />
-        ) : (
-          <AdminPortal token={token} user={user} />
-        )}
+        <ErrorBoundary resetKey={view}>
+          {view === 'landing' || !user || !token ? (
+            <LandingPage
+              readiness={readiness}
+              onOpenAuth={(mode, role = 'CUSTOMER') =>
+                setAuthModal({ open: true, mode, role })
+              }
+              onOpenDocs={handleOpenDocs}
+            />
+          ) : view === 'CUSTOMER' ? (
+            <CustomerPortal token={token} user={user} onToast={pushToast} />
+          ) : view === 'RESTAURANT' ? (
+            <RestaurantPortal token={token} user={user} onToast={pushToast} />
+          ) : view === 'RIDER' ? (
+            <RiderPortal token={token} user={user} onToast={pushToast} />
+          ) : (
+            <AdminPortal token={token} user={user} />
+          )}
+        </ErrorBoundary>
       </main>
 
       <AuthModal

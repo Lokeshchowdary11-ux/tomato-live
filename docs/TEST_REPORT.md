@@ -148,3 +148,42 @@ Because `REDIS_URL` has **not yet been updated** from the quota-exhausted Upstas
 2. Republish the app and sync GitHub using the inline workspace buttons.
 3. Re-run `API_BASE_URL=https://tomato-live.ai.studio PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test npm run simulate:stress` (note: with ~11 DB RTTs per order instead of ~31, total DB work is `~3,300` queries across `60` pooled connections — verify live whether remote Neon + Redis Cloud clears 120s, or run co-located `docker compose up --build -d` for `<1 ms` PostgreSQL/Redis RTT).
 
+---
+
+## 6. Round 3 Final Production Audit (2026-12-23)
+
+### Stability, Readiness & Security Fixes Verified
+1. **Redis False-Positive Readiness Fix (`server/lib/redis.ts`, `server/app.ts`)**:
+   - Earlier live probe of `https://tomato-live.ai.studio/ready?details=1` returned HTTP `200` (`redis.ok: true`) even though `redis_capabilities` reported `luaOk: false, geoOk: false, pubsubOk: false` (Upstash responds `PONG` to `PING` while blocking writes/Lua/GEO under quota exhaustion).
+   - Added a cached 60-second lightweight write probe (`SET diag:health:probe 1 EX 15`) inside `checkRedisHealth()`, added capability error reporting in `verifyRedisCapabilities()` (with password redaction via `redactRedisError`), and gated `GET /ready?details=1` to return HTTP `503` whenever `luaOk` or `geoOk` is false.
+   - **Verified live**: Both local `http://127.0.0.1:3000/ready?details=1` and `https://tomato-live-mu.vercel.app/ready` now accurately return HTTP **`503`** (`status: "degraded"`, `postgres.ok: true 951ms`, `redis.ok: false`).
+2. **Redis Quota Fallback Hardening (`server/modules/support/support.service.ts`, `server/modules/eval/eval.routes.ts`, `server.ts`)**:
+   - Wrapped `redis.hgetall` in support lookup and Redis GEO pipeline seeding in eval hooks with `try/catch` + `markRedisQuotaExceeded`, preventing uncaught `500` errors while Upstash is exhausted. Added global `unhandledRejection` logging in `server.ts`.
+3. **Frontend & Leaflet Stability (`src/lib/leafletLifecycle.ts`, `src/components/LiveMap.tsx`, `src/components/ErrorBoundary.tsx`, portals)**:
+   - Extracted pure, DOM-free Leaflet lifecycle guards (`bindSafeZoomTransition`, `disposeLeafletMap`) protecting against post-unmount `_onZoomTransitionEnd` (`Cannot read properties of undefined (reading '_leaflet_pos')`) and React StrictMode double cleanup.
+   - Added stale `container._leaflet_id` cleanup, finite coordinate validation, `bounds.isValid()` guard, `animate: false` programmatic view updates, React `ErrorBoundary` wrapping `<main>` keyed by active portal view, `mountedRef` async guards across `CustomerPortal`, `RiderPortal`, `RestaurantPortal`, and `AdminPortal`, and overlapping-ping prevention in `RiderPortal`.
+4. **Concurrency Error Fix & Regression Tests (`tests/regression.test.ts`)**:
+   - `isUniqueConstraintError` handles Prisma `P2002`, raw `23505`, `P2010` wrappers carrying `23505` metadata/messages, and `driverAdapterError.cause.originalCode`.
+   - Added `tests/regression.test.ts` (11 unit/contract tests covering `isUniqueConstraintError`, `isRedisQuotaError`, `redactRedisError`, `bindSafeZoomTransition`, `disposeLeafletMap`, `/health`, `/openapi.json`, unknown API route `404 ROUTE_NOT_FOUND`, and unauthenticated `POST /api/orders` `401`).
+
+### Exact Measured Verification Results
+| Check | Status | Measured Result |
+|---|---|---|
+| `npm run build` (`vite build`) | PASS | Production client bundle compiled cleanly |
+| `npm run lint` (`tsc --noEmit`) | PASS | Zero TypeScript errors |
+| `npm test` (`vitest run` in sandbox shell) | PASS | `2` files passed: `tests/regression.test.ts` (`11/11`), `tests/integration.test.ts` (`2 passed, 1 DB/Redis test skipped without env vars`) — total `13 passed, 1 skipped` |
+| Live `GET /health` (dev) | PASS | HTTP `200` (`9 ms`) |
+| Live `GET /ready?details=1` (dev) | PASS (honest `503`) | HTTP `503` degraded (`postgres.ok: true 951 ms`, `redis.ok: false`, `provider: "upstash"`, `luaOk: false`, `geoOk: false`, `pubsubOk: false`, `gemini_configured: true`, `email_configured: true`, `payment_webhook_configured: true`) |
+| Live `GET /openapi.json` & `/docs/` (dev) | PASS | HTTP `200` / `200` |
+| Live `GET /api/restaurants` (dev) | PASS | HTTP `200`, `74` restaurants preserved |
+| Live M1 Auth & RBAC (dev) | PASS | Register `201`, duplicate email `409`, login `200`, bad login `401`, bad JWT `401`, empty Zod `422`, customer → `/api/analytics/overview` `403`, customer → `/api/riders/:id/location` `403`, customer → `POST /api/orders/:id/status` `ACCEPTED` `403` |
+| Live M2 Idempotency & Race (dev) | PASS | Missing `Idempotency-Key` `400`, 4-way concurrent duplicate `POST /api/orders` `[200, 200, 200, 201]` (`1` unique order ID, zero `500`s), payload conflict `409`, cross-user GET `403` |
+| Live M6 Webhook Security (dev) | PASS | Missing signature `401 MISSING_SIGNATURE`, forged HMAC `401 INVALID_SIGNATURE`, stale timestamp `401 STALE_SIGNATURE` |
+| Live M7 Grounded AI Support (dev) | PASS | Cross-customer `403 FORBIDDEN`; authorized `200` (`source: "GEMINI"`, `delay_classification.reason_code: "PAYMENT_PENDING"`, `hasAnswer: true`, `25,203 ms`, resilient to Redis exhaustion) |
+| Live Vercel (`https://tomato-live-mu.vercel.app/`) | PASS | `/` `200`, `/health` `200`, `/ready` **`503`** (accurate degraded proxy status), `POST /api/auth/register {}` `422 VALIDATION_ERROR` |
+| Secret Hygiene Audit | PASS | Zero hardcoded secrets, DB URLs, Redis tokens, API keys, or webhook secrets in tracked files; only `.env.example` present |
+
+### Remaining External Blockers (Require User Action)
+1. **Redis Cloud `REDIS_URL`**: Both dev and published backends still point to the quota-exhausted **Upstash** instance (`500,000` request cap). Until replaced with Redis Cloud (`redis://` or `rediss://`, `noeviction`), live M3 Redis GEO writes, M4 BullMQ dispatch/30s expiry, M5 Redis Pub/Sub live fanout, and the **100-rider / 300-order in 120s** stress test remain blocked.
+2. **GitHub Push for CI Run #6**: `.github/workflows/ci.yml` (`@v7` actions) and `isUniqueConstraintError` fix are verified locally; push to GitHub to observe the green CI run on real PostgreSQL 16 + Redis 7.
+3. **Republish Persistent Backend** (when updating `REDIS_URL` / latest frontend Leaflet hardening): ensures `tomato-live.ai.studio` runs the latest `ErrorBoundary`, `LiveMap` lifecycle guard, and `support.service.ts`/`eval.routes.ts` quota guards.
