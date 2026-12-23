@@ -17,6 +17,12 @@ function createPrismaClient(): PrismaClient {
     ],
   });
 
+  const firstMeaningfulLine = (raw: string): string =>
+    raw
+      .split('\n')
+      .map((line) => line.trim())
+      .find(Boolean) || 'Unknown Prisma error';
+
   client.$on('error' as never, (evt: { message?: string }) => {
     const msg = evt?.message || 'Unknown Prisma error';
     // Neon serverless Postgres closes idle TCP sockets; Prisma reconnects automatically on the next query.
@@ -26,12 +32,31 @@ function createPrismaClient(): PrismaClient {
       });
       return;
     }
-    logger.error('prisma_error', { message: msg.split('\n')[0] });
+    // Expected concurrent unique-constraint races handled cleanly by callers (idempotency keys & pending offers)
+    if (
+      /Code:\s*`?23505`?|duplicate key value violates unique constraint/i.test(msg) &&
+      (msg.includes('OrderIdempotencyKey') ||
+        msg.includes('"customerId", key') ||
+        msg.includes('RiderOffer_orderId_pending_unique'))
+    ) {
+      logger.debug('prisma_unique_race_handled', {
+        message: firstMeaningfulLine(msg),
+      });
+      return;
+    }
+    logger.error('prisma_error', {
+      message: msg
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(' — '),
+    });
   });
 
   if (process.env.NODE_ENV === 'development') {
     client.$on('warn' as never, (evt: { message?: string }) => {
-      logger.warn('prisma_warn', { message: (evt?.message || '').split('\n')[0] });
+      logger.warn('prisma_warn', { message: firstMeaningfulLine(evt?.message || '') });
     });
   }
 
