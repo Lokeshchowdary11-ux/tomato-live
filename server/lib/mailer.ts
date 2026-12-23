@@ -28,6 +28,100 @@ export interface SendResetCodeResult {
   provider: 'resend' | 'smtp' | 'unconfigured';
 }
 
+function getResendFromAddress(): string {
+  const from = env.MAIL_FROM;
+  // Resend rejects .local placeholder domains and consumer domains; fallback cleanly to onboarding@resend.dev if .local
+  if (/\.local\b/i.test(from)) {
+    return 'Tomato Live <onboarding@resend.dev>';
+  }
+  return from;
+}
+
+async function sendViaResend(params: {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+}): Promise<void> {
+  const initialFrom = getResendFromAddress();
+  const candidates =
+    initialFrom === 'Tomato Live <onboarding@resend.dev>'
+      ? [initialFrom]
+      : [initialFrom, 'Tomato Live <onboarding@resend.dev>'];
+
+  let lastStatus = 0;
+  let lastErrorText = '';
+  for (let i = 0; i < candidates.length; i++) {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: candidates[i],
+        to: [params.to],
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+      }),
+    });
+
+    if (response.ok) return;
+
+    lastStatus = response.status;
+    lastErrorText = await response.text().catch(() => '');
+    if (lastStatus !== 403 && lastStatus !== 422) {
+      break;
+    }
+  }
+
+  throw new Error(`Resend HTTP ${lastStatus}: ${lastErrorText.slice(0, 200)}`);
+}
+
+function getSmtpFromAddress(): string {
+  const from = env.MAIL_FROM;
+  const emailOnlyRe = /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/;
+  if (
+    (/onboarding@resend\.dev/i.test(from) || /\.local\b/i.test(from)) &&
+    emailOnlyRe.test(env.SMTP_USER)
+  ) {
+    return `Tomato Live <${env.SMTP_USER}>`;
+  }
+  return from;
+}
+
+async function sendViaSmtp(params: {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+}): Promise<void> {
+  const useImplicitTls =
+    env.SMTP_PORT === 465 ? true : env.SMTP_PORT === 587 ? false : env.SMTP_SECURE;
+
+  const transporter = nodemailer.createTransport({
+    host: env.SMTP_HOST,
+    port: env.SMTP_PORT,
+    secure: useImplicitTls,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+    auth: {
+      user: env.SMTP_USER,
+      pass: env.SMTP_PASS,
+    },
+  });
+
+  await transporter.sendMail({
+    from: getSmtpFromAddress(),
+    to: params.to,
+    subject: params.subject,
+    text: params.text,
+    html: params.html,
+  });
+}
+
 export async function sendPasswordResetCodeEmail(params: {
   to: string;
   name: string;
@@ -58,59 +152,44 @@ export async function sendPasswordResetCodeEmail(params: {
     </div>
   `.trim();
 
-  if (isResendConfigured()) {
-    const response = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.RESEND_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: env.MAIL_FROM,
-        to: [params.to],
-        subject,
-        text,
-        html,
-      }),
-    });
+  const payload = { to: params.to, subject, text, html };
 
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
-      logger.error('email_delivery_failed', {
-        provider: 'resend',
-        status: response.status,
-        detail: errorText.slice(0, 200),
+  // Prefer SMTP when configured (e.g., Gmail SMTP works for any recipient without domain DNS verification),
+  // with automatic fallback to Resend (or Resend primary -> SMTP fallback).
+  const providers: Array<'smtp' | 'resend'> = [];
+  if (isSmtpConfigured()) providers.push('smtp');
+  if (isResendConfigured()) providers.push('resend');
+
+  if (providers.length === 0) {
+    logger.warn('password_reset_email_unconfigured');
+    return { sent: false, provider: 'unconfigured' };
+  }
+
+  let lastError: unknown = null;
+  for (let i = 0; i < providers.length; i++) {
+    const provider = providers[i];
+    try {
+      if (provider === 'smtp') {
+        await sendViaSmtp(payload);
+      } else {
+        await sendViaResend(payload);
+      }
+      logger.info('password_reset_email_sent', { provider });
+      return { sent: true, provider };
+    } catch (err) {
+      lastError = err;
+      const hasFallback = i < providers.length - 1;
+      logger.warn('email_delivery_attempt_failed', {
+        provider,
+        hasFallback,
+        detail: err instanceof Error ? err.message.slice(0, 200) : String(err),
       });
-      throw new Error('Failed to send verification email via Resend');
     }
-
-    logger.info('password_reset_email_sent', { provider: 'resend' });
-    return { sent: true, provider: 'resend' };
   }
 
-  if (isSmtpConfigured()) {
-    const transporter = nodemailer.createTransport({
-      host: env.SMTP_HOST,
-      port: env.SMTP_PORT,
-      secure: env.SMTP_SECURE || env.SMTP_PORT === 465,
-      auth: {
-        user: env.SMTP_USER,
-        pass: env.SMTP_PASS,
-      },
-    });
-
-    await transporter.sendMail({
-      from: env.MAIL_FROM,
-      to: params.to,
-      subject,
-      text,
-      html,
-    });
-
-    logger.info('password_reset_email_sent', { provider: 'smtp' });
-    return { sent: true, provider: 'smtp' };
-  }
-
-  logger.warn('password_reset_email_unconfigured');
-  return { sent: false, provider: 'unconfigured' };
+  logger.error('email_delivery_failed', {
+    providers,
+    detail: lastError instanceof Error ? lastError.message.slice(0, 200) : String(lastError),
+  });
+  throw new Error('Failed to send verification email');
 }

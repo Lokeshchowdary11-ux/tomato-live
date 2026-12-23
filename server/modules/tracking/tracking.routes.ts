@@ -2,11 +2,7 @@ import { Router } from 'express';
 import { prisma } from '../../lib/prisma.ts';
 import { AppError, asyncHandler } from '../../lib/errors.ts';
 import { authenticate, type AuthenticatedRequest } from '../../middleware/auth.ts';
-import {
-  createRedisSubscriber,
-  ensureRedisConnected,
-  REDIS_KEYS,
-} from '../../lib/redis.ts';
+import { subscribeToOrderTracking } from '../../lib/redis.ts';
 import { calculateDeliveryEta, type TrackingEventPayload } from '../../../src/shared/types.ts';
 import { env } from '../../config/env.ts';
 import { getFreshRiderLocation } from './tracking.helper.ts';
@@ -15,7 +11,7 @@ export const trackingRouter = Router();
 
 /**
  * GET /api/orders/:id/track - Real-time Server-Sent Events tracking stream
- * Uses Redis Pub/Sub for cross-instance fanout, sends initial snapshot, heartbeats, and cleans up on close.
+ * Uses shared Redis Pub/Sub multiplexer for cross-instance fanout, sends initial snapshot, heartbeats, and cleans up on close.
  */
 trackingRouter.get(
   '/:id/track',
@@ -68,12 +64,10 @@ trackingRouter.get(
 
     res.write('retry: 3000\n\n');
 
-    const channel = REDIS_KEYS.trackingChannel(orderId);
-    let subscriber: ReturnType<typeof createRedisSubscriber> | null = null;
-    let subscribed = false;
     let cleaned = false;
     let snapshotSent = false;
     let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let unsubscribeTracking: (() => void) | null = null;
     const pendingMessages: Array<{ eventName: string; payload: unknown }> = [];
 
     const dispatchOrBuffer = (eventName: string, payload: unknown) => {
@@ -85,8 +79,8 @@ trackingRouter.get(
       writeEvent(eventName, payload);
     };
 
-    const onMessage = (chan: string, rawMessage: string) => {
-      if (chan !== channel || cleaned) return;
+    const onMessage = (_chan: string, rawMessage: string) => {
+      if (cleaned) return;
       try {
         const parsed = JSON.parse(rawMessage) as { event?: string; data?: Record<string, unknown> };
         const eventName = parsed.event || 'update';
@@ -112,18 +106,9 @@ trackingRouter.get(
         clearInterval(heartbeat);
         heartbeat = null;
       }
-      if (subscriber) {
-        const sub = subscriber;
-        subscriber = null;
-        sub.off('message', onMessage);
-        if (subscribed) {
-          subscribed = false;
-          sub.unsubscribe(channel).catch(() => {}).finally(() => {
-            sub.disconnect();
-          });
-        } else {
-          sub.disconnect();
-        }
+      if (unsubscribeTracking) {
+        unsubscribeTracking();
+        unsubscribeTracking = null;
       }
     };
 
@@ -133,35 +118,16 @@ trackingRouter.get(
 
     if (cleaned) return;
 
-    // 1. Subscribe FIRST so no live event is dropped between snapshot read and subscription readiness
-    subscriber = createRedisSubscriber();
+    // 1. Attach shared Pub/Sub subscription FIRST so no live event is dropped between snapshot read and subscription readiness
     try {
-      const connected = await ensureRedisConnected(subscriber);
+      const sub = await subscribeToOrderTracking(orderId, onMessage);
       if (cleaned) {
-        subscriber?.disconnect();
-        subscriber = null;
+        sub.unsubscribe();
         return;
       }
-      if (connected && subscriber) {
-        subscriber.on('message', onMessage);
-        await subscriber.subscribe(channel);
-        if (cleaned) {
-          subscriber?.off('message', onMessage);
-          subscriber?.unsubscribe(channel).catch(() => {}).finally(() => {
-            subscriber?.disconnect();
-          });
-          subscriber = null;
-          return;
-        }
-        subscribed = true;
-      }
+      unsubscribeTracking = sub.unsubscribe;
     } catch {
       // Redis Pub/Sub unavailable — keep SSE stream open with snapshot & heartbeats
-      if (subscriber) {
-        subscriber.off('message', onMessage);
-        subscriber.disconnect();
-        subscriber = null;
-      }
     }
 
     if (cleaned) return;

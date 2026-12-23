@@ -1,5 +1,12 @@
 import { Queue } from 'bullmq';
-import { getBullMQConnectionOptions, ensureRedisConnected, getRedis } from '../../lib/redis.ts';
+import {
+  getBullMQConnectionOptions,
+  ensureRedisConnected,
+  getRedis,
+  isRedisQuotaCoolingDown,
+  isRedisQuotaError,
+  markRedisQuotaExceeded,
+} from '../../lib/redis.ts';
 import { env } from '../../config/env.ts';
 import { prisma } from '../../lib/prisma.ts';
 import { logger } from '../../lib/logger.ts';
@@ -37,9 +44,16 @@ export function getDispatchQueue(): Queue<DispatchJobData> {
           type: 'exponential',
           delay: 1000,
         },
-        removeOnComplete: { count: 1000 },
-        removeOnFail: { count: 2000 },
+        removeOnComplete: { count: 200, age: 3600 },
+        removeOnFail: { count: 500, age: 7200 },
       },
+    });
+    dispatchQueue.on('error', (err) => {
+      if (isRedisQuotaError(err)) {
+        markRedisQuotaExceeded('dispatch_queue', err.message);
+      } else {
+        logger.debug('dispatch_queue_error', { error: err.message });
+      }
     });
   }
   return dispatchQueue;
@@ -55,27 +69,47 @@ export function getOfferExpiryQueue(): Queue<OfferExpiryJobData> {
           type: 'fixed',
           delay: 1000,
         },
-        removeOnComplete: { count: 1000 },
-        removeOnFail: { count: 2000 },
+        removeOnComplete: { count: 200, age: 3600 },
+        removeOnFail: { count: 500, age: 7200 },
       },
+    });
+    offerExpiryQueue.on('error', (err) => {
+      if (isRedisQuotaError(err)) {
+        markRedisQuotaExceeded('offer_expiry_queue', err.message);
+      } else {
+        logger.debug('offer_expiry_queue_error', { error: err.message });
+      }
     });
   }
   return offerExpiryQueue;
 }
 
 export async function enqueueDispatchJob(data: DispatchJobData, delayMs = 0): Promise<string | null> {
+  if (isRedisQuotaCoolingDown()) return null;
   const ready = await ensureRedisConnected(getRedis());
   if (!ready) {
     logger.warn('enqueue_dispatch_skipped_redis_offline', { orderId: data.orderId });
     return null;
   }
   const jobId = `dispatch-${data.orderId}-attempt-${data.attemptNumber}`;
-  const queue = getDispatchQueue();
-  const job = await queue.add('assign-rider', data, {
-    jobId,
-    delay: delayMs,
-  });
-  return job.id ?? jobId;
+  try {
+    const queue = getDispatchQueue();
+    const job = await queue.add('assign-rider', data, {
+      jobId,
+      delay: delayMs,
+    });
+    return job.id ?? jobId;
+  } catch (err) {
+    if (isRedisQuotaError(err)) {
+      markRedisQuotaExceeded('enqueue_dispatch', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+    logger.warn('enqueue_dispatch_failed', {
+      orderId: data.orderId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
 }
 
 /**
@@ -111,18 +145,31 @@ export async function enqueueOfferExpiryJob(
   data: OfferExpiryJobData,
   timeoutSeconds = env.OFFER_TIMEOUT_SECONDS
 ): Promise<string | null> {
+  if (isRedisQuotaCoolingDown()) return null;
   const ready = await ensureRedisConnected(getRedis());
   if (!ready) {
     logger.warn('enqueue_expiry_skipped_redis_offline', { offerId: data.offerId });
     return null;
   }
   const jobId = `expiry-${data.offerId}`;
-  const queue = getOfferExpiryQueue();
-  const job = await queue.add('expire-offer', data, {
-    jobId,
-    delay: Math.max(1000, timeoutSeconds * 1000),
-  });
-  return job.id ?? jobId;
+  try {
+    const queue = getOfferExpiryQueue();
+    const job = await queue.add('expire-offer', data, {
+      jobId,
+      delay: Math.max(1000, timeoutSeconds * 1000),
+    });
+    return job.id ?? jobId;
+  } catch (err) {
+    if (isRedisQuotaError(err)) {
+      markRedisQuotaExceeded('enqueue_expiry', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+    logger.warn('enqueue_expiry_failed', {
+      offerId: data.offerId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
 }
 
 let isRelayingOutbox = false;
@@ -132,7 +179,7 @@ let isRelayingOutbox = false;
  * using a single queue.addBulk() Redis round trip and a single batch updateMany() DB round trip.
  */
 export async function relayPendingOutboxEvents(batchSize = 100): Promise<number> {
-  if (isRelayingOutbox) return 0;
+  if (isRelayingOutbox || isRedisQuotaCoolingDown()) return 0;
   isRelayingOutbox = true;
   try {
     const ready = await ensureRedisConnected(getRedis());
@@ -211,6 +258,10 @@ export async function relayPendingOutboxEvents(batchSize = 100): Promise<number>
 
     return publishedIds.length;
   } catch (err) {
+    if (isRedisQuotaError(err)) {
+      markRedisQuotaExceeded('outbox_relay', err instanceof Error ? err.message : String(err));
+      return 0;
+    }
     logger.warn('outbox_batch_relay_failed', {
       error: err instanceof Error ? err.message : String(err),
     });

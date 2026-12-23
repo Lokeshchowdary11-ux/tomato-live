@@ -1,5 +1,11 @@
 import type { Request, Response, NextFunction } from 'express';
-import { ensureRedisConnected, getRedis, REDIS_KEYS } from '../lib/redis.ts';
+import {
+  ensureRedisConnected,
+  getRedis,
+  isRedisQuotaError,
+  markRedisQuotaExceeded,
+  REDIS_KEYS,
+} from '../lib/redis.ts';
 import { AppError } from '../lib/errors.ts';
 import { env } from '../config/env.ts';
 
@@ -52,7 +58,10 @@ export function createRateLimiter(options: RateLimitOptions) {
         return;
       }
       next();
-    } catch {
+    } catch (err) {
+      if (isRedisQuotaError(err)) {
+        markRedisQuotaExceeded('rate_limit', err instanceof Error ? err.message : String(err));
+      }
       next();
     }
   };

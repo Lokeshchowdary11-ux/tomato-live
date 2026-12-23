@@ -8,7 +8,7 @@ import { errorHandler } from './lib/errors.ts';
 import { logger } from './lib/logger.ts';
 import { metrics } from './lib/metrics.ts';
 import { checkPostgresHealth } from './lib/prisma.ts';
-import { checkRedisHealth } from './lib/redis.ts';
+import { checkRedisHealth, verifyRedisCapabilities } from './lib/redis.ts';
 import { isEmailDeliveryConfigured } from './lib/mailer.ts';
 import { openApiSpec } from './openapi.ts';
 import { authRouter } from './modules/auth/auth.routes.ts';
@@ -88,14 +88,20 @@ export function createApp() {
     });
   });
 
-  app.get('/ready', async (_req, res) => {
-    const [postgres, redis] = await Promise.all([checkPostgresHealth(), checkRedisHealth()]);
+  app.get('/ready', async (req, res) => {
+    const includeDetails = req.query.details === '1';
+    const [postgres, redis, redisCapabilities] = await Promise.all([
+      checkPostgresHealth(),
+      checkRedisHealth(),
+      includeDetails ? verifyRedisCapabilities() : Promise.resolve(undefined),
+    ]);
     const ready = postgres.ok && redis.ok;
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ready' : 'degraded',
       dependencies: {
         postgres,
         redis,
+        ...(redisCapabilities ? { redis_capabilities: redisCapabilities } : {}),
         gemini_configured: Boolean(env.GEMINI_API_KEY),
         email_configured: isEmailDeliveryConfigured(),
         payment_webhook_configured: Boolean(env.PAYMENT_WEBHOOK_SECRET),

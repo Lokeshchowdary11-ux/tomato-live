@@ -7,6 +7,8 @@ import { riderLocationSchema } from '../../../src/shared/validation.ts';
 import {
   ensureRedisConnected,
   getRedis,
+  isRedisQuotaError,
+  markRedisQuotaExceeded,
   publishTrackingEvent,
   REDIS_KEYS,
 } from '../../lib/redis.ts';
@@ -119,25 +121,38 @@ ridersRouter.post(
     let shouldPersistDbSample = true;
     let isIdleCached = false;
     if (redisReady) {
-      const pipe = redis.pipeline();
-      if (isOnline) {
-        pipe.geoadd(REDIS_KEYS.ridersGeo, parsed.lng, parsed.lat, riderId);
-      } else {
-        pipe.zrem(REDIS_KEYS.ridersGeo, riderId);
+      try {
+        const pipe = redis.pipeline();
+        if (isOnline) {
+          pipe.geoadd(REDIS_KEYS.ridersGeo, parsed.lng, parsed.lat, riderId);
+        } else {
+          pipe.zrem(REDIS_KEYS.ridersGeo, riderId);
+        }
+        pipe.hset(REDIS_KEYS.riderMeta(riderId), {
+          lat: String(parsed.lat),
+          lng: String(parsed.lng),
+          lastSeenMs: String(nowMs),
+          online: isOnline ? '1' : '0',
+        });
+        pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, riderId);
+        pipe.set(REDIS_KEYS.riderSampleAt(riderId), String(nowMs), 'EX', 45, 'NX');
+        pipe.get(riderIdleKey(riderId));
+        const results = await pipe.exec();
+        const quotaErr = results?.find(([err]) => err && isRedisQuotaError(err))?.[0];
+        if (quotaErr) {
+          markRedisQuotaExceeded('rider_location_pipeline', quotaErr.message);
+        } else {
+          const setNxResult = results?.[results.length - 2]?.[1];
+          isIdleCached = results?.[results.length - 1]?.[1] === '1';
+          shouldPersistDbSample = setNxResult === 'OK' || !isOnline;
+        }
+      } catch (err) {
+        if (isRedisQuotaError(err)) {
+          markRedisQuotaExceeded('rider_location', err instanceof Error ? err.message : String(err));
+        }
+        shouldPersistDbSample = true;
+        isIdleCached = false;
       }
-      pipe.hset(REDIS_KEYS.riderMeta(riderId), {
-        lat: String(parsed.lat),
-        lng: String(parsed.lng),
-        lastSeenMs: String(nowMs),
-        online: isOnline ? '1' : '0',
-      });
-      pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, riderId);
-      pipe.set(REDIS_KEYS.riderSampleAt(riderId), String(nowMs), 'EX', 45, 'NX');
-      pipe.get(riderIdleKey(riderId));
-      const results = await pipe.exec();
-      const setNxResult = results?.[results.length - 2]?.[1];
-      isIdleCached = results?.[results.length - 1]?.[1] === '1';
-      shouldPersistDbSample = setNxResult === 'OK' || !isOnline;
     }
 
     if (shouldPersistDbSample) {
@@ -189,7 +204,7 @@ ridersRouter.post(
     });
 
     if (activeAssignments.length === 0 && redisReady) {
-      await redis.set(riderIdleKey(riderId), '1', 'EX', 30);
+      await redis.set(riderIdleKey(riderId), '1', 'EX', 30).catch(() => {});
     }
 
     await Promise.all(

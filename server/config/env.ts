@@ -11,7 +11,7 @@ function stripWrappingQuotesAndEnvPrefix(raw: string, varName: string): string {
   const exportPrefix = new RegExp(`^export\\s+${varName}\\s*=\\s*`, 'i');
   const varPrefix = new RegExp(`^${varName}\\s*=\\s*`, 'i');
   s = s.replace(exportPrefix, '').replace(varPrefix, '').trim();
-  // Strip accidental `redis-cli ... -u ` prefix when copied from Upstash console
+  // Strip accidental `redis-cli ... -u ` prefix when copied from provider console
   if (varName === 'REDIS_URL') {
     const cliMatch = s.match(/-u\s+(.+)$/i);
     if (cliMatch) s = cliMatch[1].trim();
@@ -26,17 +26,18 @@ function normalizeRedisUrl(raw: string | undefined): string {
   let s = stripWrappingQuotesAndEnvPrefix(raw, 'REDIS_URL');
   if (!s) return 'redis://localhost:6379';
 
-  // If scheme was omitted (e.g. //default:token@host:6379), restore it
-  if (s.startsWith('//')) {
-    s = s.includes('.upstash.io') ? `rediss:${s}` : `redis:${s}`;
-  } else if (!/^rediss?:\/\//i.test(s) && s.includes('@')) {
-    s = s.includes('.upstash.io') ? `rediss://${s}` : `redis://${s}`;
-  }
+  const forceTlsScheme = String(process.env.REDIS_TLS || 'false').toLowerCase() === 'true';
+  const defaultScheme = forceTlsScheme ? 'rediss' : 'redis';
 
-  // Upstash Redis requires TLS
-  if (/^redis:\/\//i.test(s) && s.includes('.upstash.io')) {
+  // Restore missing scheme (e.g. //default:pass@host:port or user:pass@host:port or host:port)
+  if (s.startsWith('//')) {
+    s = `${defaultScheme}:${s}`;
+  } else if (!/^rediss?:\/\//i.test(s)) {
+    s = `${defaultScheme}://${s}`;
+  } else if (forceTlsScheme && /^redis:\/\//i.test(s)) {
     s = s.replace(/^redis:\/\//i, 'rediss://');
   }
+
   return s;
 }
 
@@ -74,12 +75,47 @@ function normalizeDatabaseUrl(raw: string | undefined): string {
   return cleaned;
 }
 
+function normalizeMailFrom(raw: string | undefined, fallbackEmail?: string): string {
+  const cleaned = raw ? stripWrappingQuotesAndEnvPrefix(raw, 'MAIL_FROM') : '';
+  const emailOnlyRe = /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/;
+  const namedEmailRe = /^([^<>]+?)\s*<\s*([^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)\s*>$/;
+
+  if (cleaned) {
+    if (emailOnlyRe.test(cleaned)) {
+      return cleaned;
+    }
+    const named = cleaned.match(namedEmailRe);
+    if (named) {
+      const display = named[1].replace(/^["']+|["']+$/g, '').trim();
+      const addr = named[2].trim();
+      return display ? `${display} <${addr}>` : addr;
+    }
+  }
+
+  const fb = fallbackEmail && emailOnlyRe.test(fallbackEmail) ? fallbackEmail : '';
+  if (fb) {
+    return `Tomato Live <${fb}>`;
+  }
+  return 'Tomato Live <onboarding@resend.dev>';
+}
+
+const cleanedSmtpUser = stripWrappingQuotesAndEnvPrefix(process.env.SMTP_USER || '', 'SMTP_USER');
+
+const cleanedSmtpHost = stripWrappingQuotesAndEnvPrefix(process.env.SMTP_HOST || '', 'SMTP_HOST');
+const cleanedSmtpPassRaw = stripWrappingQuotesAndEnvPrefix(process.env.SMTP_PASS || '', 'SMTP_PASS');
+const cleanedSmtpPass = /gmail\.com$/i.test(cleanedSmtpHost)
+  ? cleanedSmtpPassRaw.replace(/\s+/g, '')
+  : cleanedSmtpPassRaw;
+
 export const env = {
   PORT: Number(process.env.PORT || 3000),
   NODE_ENV: process.env.NODE_ENV || 'development',
   APP_URL: process.env.APP_URL || 'http://localhost:3000',
   DATABASE_URL: normalizeDatabaseUrl(process.env.DATABASE_URL),
   REDIS_URL: normalizeRedisUrl(process.env.REDIS_URL),
+  REDIS_TLS: String(process.env.REDIS_TLS || 'false').toLowerCase() === 'true',
+  REDIS_TLS_REJECT_UNAUTHORIZED:
+    String(process.env.REDIS_TLS_REJECT_UNAUTHORIZED || 'true').toLowerCase() !== 'false',
   JWT_SECRET: process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length > 0
     ? process.env.JWT_SECRET.trim()
     : runtimeJwtFallback,
@@ -97,12 +133,12 @@ export const env = {
   WEBHOOK_TOLERANCE_SECONDS: Number(process.env.WEBHOOK_TOLERANCE_SECONDS || 300),
   CORS_ORIGIN: process.env.CORS_ORIGIN || '',
   ADMIN_BOOTSTRAP_KEY: process.env.ADMIN_BOOTSTRAP_KEY || '',
-  RESEND_API_KEY: (process.env.RESEND_API_KEY || '').trim(),
-  SMTP_HOST: (process.env.SMTP_HOST || '').trim(),
+  RESEND_API_KEY: stripWrappingQuotesAndEnvPrefix(process.env.RESEND_API_KEY || '', 'RESEND_API_KEY'),
+  SMTP_HOST: cleanedSmtpHost,
   SMTP_PORT: Number(process.env.SMTP_PORT || 587),
   SMTP_SECURE: String(process.env.SMTP_SECURE || 'false').toLowerCase() === 'true',
-  SMTP_USER: (process.env.SMTP_USER || '').trim(),
-  SMTP_PASS: process.env.SMTP_PASS || '',
-  MAIL_FROM: (process.env.MAIL_FROM || 'Tomato Live <no-reply@tomatolive.local>').trim(),
+  SMTP_USER: cleanedSmtpUser,
+  SMTP_PASS: cleanedSmtpPass,
+  MAIL_FROM: normalizeMailFrom(process.env.MAIL_FROM, cleanedSmtpUser),
   RESET_CODE_TTL_MINUTES: Math.max(1, Math.min(60, Number(process.env.RESET_CODE_TTL_MINUTES || 10))),
 } as const;

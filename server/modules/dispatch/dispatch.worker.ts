@@ -5,6 +5,11 @@ import {
   getBullMQConnectionOptions,
   getRedis,
   ensureRedisConnected,
+  checkRedisHealth,
+  inspectRedisPolicyAndMemory,
+  isRedisQuotaCoolingDown,
+  isRedisQuotaError,
+  markRedisQuotaExceeded,
   publishTrackingEvent,
   REDIS_KEYS,
 } from '../../lib/redis.ts';
@@ -51,32 +56,42 @@ async function findNearbyOnlineRidersFromRedis(
   lng: number,
   radiusKm: number
 ): Promise<GeoCandidate[]> {
+  if (isRedisQuotaCoolingDown()) return [];
   const redis = getRedis();
   const ready = await ensureRedisConnected(redis);
   if (!ready) return [];
 
-  const raw = (await redis.call(
-    'GEOSEARCH',
-    REDIS_KEYS.ridersGeo,
-    'FROMLONLAT',
-    String(lng),
-    String(lat),
-    'BYRADIUS',
-    String(radiusKm),
-    'km',
-    'ASC',
-    'WITHDIST',
-    'COUNT',
-    '100'
-  )) as Array<[string, string]> | null;
+  let raw: Array<[string, string]> | null = null;
+  let metaResults: Array<[Error | null, unknown]> | null = null;
+  try {
+    raw = (await redis.call(
+      'GEOSEARCH',
+      REDIS_KEYS.ridersGeo,
+      'FROMLONLAT',
+      String(lng),
+      String(lat),
+      'BYRADIUS',
+      String(radiusKm),
+      'km',
+      'ASC',
+      'WITHDIST',
+      'COUNT',
+      '100'
+    )) as Array<[string, string]> | null;
 
-  if (!raw || raw.length === 0) return [];
+    if (!raw || raw.length === 0) return [];
 
-  const pipe = redis.pipeline();
-  for (const [riderId] of raw) {
-    pipe.hgetall(REDIS_KEYS.riderMeta(riderId));
+    const pipe = redis.pipeline();
+    for (const [riderId] of raw) {
+      pipe.hgetall(REDIS_KEYS.riderMeta(riderId));
+    }
+    metaResults = await pipe.exec();
+  } catch (err) {
+    if (isRedisQuotaError(err)) {
+      markRedisQuotaExceeded('worker_geosearch', err instanceof Error ? err.message : String(err));
+    }
+    return [];
   }
-  const metaResults = await pipe.exec();
   const nowMs = Date.now();
   const offlineThresholdMs = env.RIDER_OFFLINE_SECONDS * 1000;
 
@@ -565,6 +580,8 @@ export function startDispatchWorkers(): StartedWorkers {
   const dispatchWorker = new Worker<DispatchJobData>(QUEUE_NAMES.dispatch, processDispatchJob, {
     connection,
     concurrency: 20,
+    stalledInterval: 120000,
+    drainDelay: 30,
   });
 
   const expiryWorker = new Worker<OfferExpiryJobData>(
@@ -573,8 +590,37 @@ export function startDispatchWorkers(): StartedWorkers {
     {
       connection,
       concurrency: 15,
+      stalledInterval: 120000,
+      drainDelay: 30,
     }
   );
+
+  let workersPausedForQuota = false;
+  let quotaResumeTimer: NodeJS.Timeout | null = null;
+
+  const handleWorkerRedisError = (workerName: string, err: Error) => {
+    if (isRedisQuotaError(err)) {
+      markRedisQuotaExceeded(workerName, err.message);
+      if (!workersPausedForQuota) {
+        workersPausedForQuota = true;
+        void Promise.allSettled([dispatchWorker.pause(), expiryWorker.pause()]);
+        quotaResumeTimer = setTimeout(async () => {
+          quotaResumeTimer = null;
+          const health = await checkRedisHealth();
+          if (health.ok) {
+            workersPausedForQuota = false;
+            dispatchWorker.resume();
+            expiryWorker.resume();
+          }
+        }, 305000);
+      }
+      return;
+    }
+    logger.warn(`${workerName}_error`, { error: err.message });
+  };
+
+  dispatchWorker.on('error', (err) => handleWorkerRedisError('dispatch_worker', err));
+  expiryWorker.on('error', (err) => handleWorkerRedisError('expiry_worker', err));
 
   dispatchWorker.on('failed', (job, err) => {
     logger.error('dispatch_worker_job_failed', {
@@ -592,12 +638,109 @@ export function startDispatchWorkers(): StartedWorkers {
     });
   });
 
-  // Poll transactional outbox reliably every 1s as durable fallback for missed immediate dispatches
+  let isRecovering = false;
+  const recoverPendingDispatchState = async () => {
+    if (isRecovering || workersPausedForQuota || isRedisQuotaCoolingDown()) return;
+    isRecovering = true;
+    try {
+      const policyInfo = await inspectRedisPolicyAndMemory();
+      if (policyInfo.evictionPolicy && policyInfo.evictionPolicy !== 'noeviction') {
+        logger.warn('redis_eviction_policy_warning', {
+          evictionPolicy: policyInfo.evictionPolicy,
+          recommended: 'noeviction',
+          usedMemory: policyInfo.usedMemoryHuman,
+          maxMemory: policyInfo.maxMemoryHuman,
+        });
+      } else if (policyInfo.evictionPolicy) {
+        logger.info('redis_policy_verified', {
+          evictionPolicy: policyInfo.evictionPolicy,
+          usedMemory: policyInfo.usedMemoryHuman,
+          maxMemory: policyInfo.maxMemoryHuman,
+          connectedClients: policyInfo.connectedClients,
+        });
+      }
+
+      const relayed = await relayPendingOutboxEvents(100);
+
+      // Recover READY unassigned orders whose OutboxEvent may have been published to a previous Redis instance
+      const orphanedOrders = await prisma.order.findMany({
+        where: {
+          status: 'READY',
+          assignment: { is: null },
+          offers: {
+            none: {
+              status: 'PENDING',
+              expiresAt: { gt: new Date() },
+            },
+          },
+        },
+        select: {
+          id: true,
+          offers: {
+            select: { attemptNumber: true },
+            orderBy: { attemptNumber: 'desc' },
+            take: 1,
+          },
+        },
+        take: 200,
+      });
+
+      let recoveredOrders = 0;
+      for (const ord of orphanedOrders) {
+        const nextAttempt = (ord.offers[0]?.attemptNumber ?? 0) + 1;
+        const jobId = await enqueueDispatchJob({
+          orderId: ord.id,
+          attemptNumber: nextAttempt,
+          radiusKm: env.DISPATCH_RADIUS_KM,
+        });
+        if (jobId) recoveredOrders += 1;
+      }
+
+      // Recover active or overdue PENDING offers onto the current Redis offer-expiry queue
+      const pendingOffers = await prisma.riderOffer.findMany({
+        where: { status: 'PENDING' },
+        select: { id: true, orderId: true, riderId: true, attemptNumber: true, expiresAt: true },
+        take: 200,
+      });
+      const nowMs = Date.now();
+      for (const off of pendingOffers) {
+        const remainingSec = Math.max(1, Math.ceil((off.expiresAt.getTime() - nowMs) / 1000));
+        await enqueueOfferExpiryJob(
+          {
+            offerId: off.id,
+            orderId: off.orderId,
+            riderId: off.riderId,
+            attemptNumber: off.attemptNumber,
+          },
+          off.expiresAt.getTime() <= nowMs ? 1 : remainingSec
+        );
+      }
+
+      if (relayed > 0 || recoveredOrders > 0 || pendingOffers.length > 0) {
+        logger.info('dispatch_recovery_completed', {
+          relayedOutbox: relayed,
+          recoveredOrders,
+          recoveredOffers: pendingOffers.length,
+        });
+      }
+    } catch (err) {
+      logger.warn('dispatch_recovery_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      isRecovering = false;
+    }
+  };
+
+  void recoverPendingDispatchState();
+
+  // Poll transactional outbox reliably every 3s as durable fallback for missed immediate dispatches
   const outboxTimer = setInterval(() => {
+    if (workersPausedForQuota || isRedisQuotaCoolingDown()) return;
     relayPendingOutboxEvents().catch((err) => {
       logger.warn('outbox_relay_error', { error: err instanceof Error ? err.message : String(err) });
     });
-  }, 1000);
+  }, 3000);
 
   return {
     dispatchWorker,
@@ -605,6 +748,7 @@ export function startDispatchWorkers(): StartedWorkers {
     outboxTimer,
     stop: async () => {
       clearInterval(outboxTimer);
+      if (quotaResumeTimer) clearTimeout(quotaResumeTimer);
       await Promise.all([dispatchWorker.close(), expiryWorker.close()]);
     },
   };

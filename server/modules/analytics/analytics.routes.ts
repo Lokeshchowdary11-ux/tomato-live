@@ -125,11 +125,15 @@ analyticsRouter.get(
     let redisTrackedRiders = 0;
     const redis = getRedis();
     if (await ensureRedisConnected(redis)) {
-      redisTrackedRiders = await redis.zcount(
-        REDIS_KEYS.ridersLastSeen,
-        Date.now() - env.RIDER_OFFLINE_SECONDS * 1000,
-        '+inf'
-      );
+      try {
+        redisTrackedRiders = await redis.zcount(
+          REDIS_KEYS.ridersLastSeen,
+          Date.now() - env.RIDER_OFFLINE_SECONDS * 1000,
+          '+inf'
+        );
+      } catch {
+        redisTrackedRiders = 0;
+      }
     }
 
     res.json({
