@@ -1,0 +1,37 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://tomato-live.ai.studio/api/:path*"
+    },
+    {
+      "source": "/health",
+      "destination": "https://tomato-live.ai.studio/health"
+    },
+    {
+      "source": "/ready",
+      "destination": "https://tomato-live.ai.studio/ready"
+    },
+    {
+      "source": "/metrics",
+      "destination": "https://tomato-live.ai.studio/metrics"
+    },
+    {
+      "source": "/openapi.json",
+      "destination": "https://tomato-live.ai.studio/openapi.json"
+    },
+    {
+      "source": "/docs",
+      "destination": "https://tomato-live.ai.studio/docs"
+    },
+    {
+      "source": "/docs/:path*",
+      "destination": "https://tomato-live.ai.studio/docs/:path*"
+    },
+    {
+      "source": "/((?!api/|docs|health|ready|metrics|openapi\\.json).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

@@ -16,6 +16,33 @@ export class AppError extends Error {
   }
 }
 
+export function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as {
+    code?: unknown;
+    message?: unknown;
+    meta?: {
+      code?: unknown;
+      message?: unknown;
+      driverAdapterError?: { cause?: { originalCode?: unknown } };
+    };
+  };
+  const code = typeof e.code === 'string' ? e.code : '';
+  const metaCode = typeof e.meta?.code === 'string' ? e.meta.code : '';
+  const originalCode =
+    typeof e.meta?.driverAdapterError?.cause?.originalCode === 'string'
+      ? e.meta.driverAdapterError.cause.originalCode
+      : '';
+  if (code === 'P2002' || code === '23505' || metaCode === '23505' || originalCode === '23505') {
+    return true;
+  }
+  const combinedMessage = [
+    typeof e.message === 'string' ? e.message : '',
+    typeof e.meta?.message === 'string' ? e.meta.message : '',
+  ].join(' ');
+  return /23505|duplicate key value violates unique constraint/i.test(combinedMessage);
+}
+
 export function errorHandler(
   err: unknown,
   req: Request,
@@ -51,7 +78,7 @@ export function errorHandler(
 
   // Handle Prisma connection / known errors cleanly without leaking internal SQL
   const maybePrisma = err as { code?: string; name?: string; message?: string };
-  if (maybePrisma?.code === 'P2002') {
+  if (isUniqueConstraintError(err)) {
     res.status(409).json({
       error: {
         code: 'CONFLICT',

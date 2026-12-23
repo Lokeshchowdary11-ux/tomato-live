@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import { OrderStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.ts';
-import { AppError, asyncHandler } from '../../lib/errors.ts';
+import { AppError, asyncHandler, isUniqueConstraintError } from '../../lib/errors.ts';
 import { authenticate, requireRoles, type AuthenticatedRequest } from '../../middleware/auth.ts';
 import { createRateLimiter } from '../../middleware/rateLimit.ts';
 import { createOrderSchema, updateOrderStatusSchema } from '../../../src/shared/validation.ts';
@@ -433,10 +433,8 @@ ordersRouter.post(
         FROM ins_order o
       `;
     } catch (err) {
-      // Concurrent race on unique (customerId, key): return original or 409 conflict
-      const pgCode = (err as { code?: string; meta?: { code?: string } })?.code ||
-        (err as { meta?: { code?: string } })?.meta?.code;
-      if (pgCode === 'P2002' || pgCode === '23505') {
+      // Concurrent race on unique (customerId, key) — Prisma $executeRaw wraps PG 23505 in P2010
+      if (isUniqueConstraintError(err)) {
         const winner = await fetchExistingOnRace();
         if (winner) {
           res.status(200).json(serializeOrder(winner));

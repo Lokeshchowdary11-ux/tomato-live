@@ -172,6 +172,15 @@ export class ApiClientError extends Error {
   }
 }
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || '';
+const API_BASE_URL = RAW_API_BASE.replace(/\/+$/, '');
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
@@ -191,7 +200,7 @@ export async function apiRequest<T>(
     headers['Authorization'] = `Bearer ${options.token}`;
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     method: options.method || 'GET',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -218,7 +227,7 @@ export async function apiRequest<T>(
 }
 
 export function fetchReadiness(): Promise<ReadinessState> {
-  return fetch('/ready').then(async (res) => (await res.json()) as ReadinessState);
+  return fetch(apiUrl('/ready')).then(async (res) => (await res.json()) as ReadinessState);
 }
 
 export function createOrder(

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   apiRequest,
+  apiUrl,
   createOrder,
   ApiClientError,
   type AuthUser,
@@ -98,7 +99,7 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
 
     setTrackState('connecting');
     const source = new EventSource(
-      `/api/orders/${encodeURIComponent(activeOrderId)}/track?token=${encodeURIComponent(token)}`
+      apiUrl(`/api/orders/${encodeURIComponent(activeOrderId)}/track?token=${encodeURIComponent(token)}`)
     );
 
     const handlePayload = (event: MessageEvent) => {

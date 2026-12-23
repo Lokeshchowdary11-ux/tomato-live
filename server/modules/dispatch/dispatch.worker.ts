@@ -14,6 +14,7 @@ import {
   REDIS_KEYS,
 } from '../../lib/redis.ts';
 import { env } from '../../config/env.ts';
+import { isUniqueConstraintError } from '../../lib/errors.ts';
 import { logger } from '../../lib/logger.ts';
 import { metrics } from '../../lib/metrics.ts';
 import { haversineKm } from '../../../src/shared/types.ts';
@@ -461,10 +462,8 @@ export async function processDispatchJob(job: Job<DispatchJobData>): Promise<voi
     `;
     createdOfferId = inserted[0]?.id ?? null;
   } catch (err) {
-    // Handle partial unique index collision cleanly if a concurrent worker created a PENDING offer first
-    const pgCode = (err as { code?: string; meta?: { code?: string } })?.code ||
-      (err as { meta?: { code?: string } })?.meta?.code;
-    if (pgCode === 'P2002' || pgCode === '23505') {
+    // Handle partial unique index collision cleanly (Prisma $queryRaw wraps PG 23505 in P2010)
+    if (isUniqueConstraintError(err)) {
       logger.info('dispatch_concurrent_offer_deduped', { orderId, jobId: job.id });
       return;
     }
