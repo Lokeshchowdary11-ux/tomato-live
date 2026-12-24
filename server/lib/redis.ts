@@ -1,5 +1,11 @@
 import Redis, { type RedisOptions } from 'ioredis';
-import { env } from '../config/env.ts';
+import {
+  env,
+  detectRedisProvider,
+  getRuntimeRedisUrl,
+  validateRedisUrl,
+  type RedisProviderKind,
+} from '../config/env.ts';
 import { logger } from './logger.ts';
 
 export const REDIS_KEYS = {
@@ -27,9 +33,39 @@ let loggedRedisQuotaOnce = false;
 const REDIS_RETRY_COOLDOWN_MS = 30000;
 const REDIS_QUOTA_COOLDOWN_MS = 300000;
 
+let lastConfiguredRedisUrl = getRuntimeRedisUrl();
+
+function syncRuntimeRedisUrl(): string {
+  const current = getRuntimeRedisUrl();
+  if (current !== lastConfiguredRedisUrl) {
+    lastConfiguredRedisUrl = current;
+    redisCooldownUntilMs = 0;
+    redisQuotaCooldownUntilMs = 0;
+    loggedRedisOfflineOnce = false;
+    loggedRedisQuotaOnce = false;
+    lastWriteProbeOkAtMs = 0;
+    lastWriteProbeError = null;
+    sharedSubPatternActive = false;
+    if (sharedRedis) {
+      sharedRedis.disconnect(false);
+      sharedRedis = null;
+    }
+    if (sharedPub) {
+      sharedPub.disconnect(false);
+      sharedPub = null;
+    }
+    if (sharedSub) {
+      sharedSub.disconnect(false);
+      sharedSub = null;
+    }
+  }
+  return current;
+}
+
 export function redactRedisError(message: string): string {
   return message
     .replace(/((?:rediss?:)?\/\/[^:\s/]*:)[^@\s]+(@)/gi, '$1[REDACTED]$2')
+    .replace(/([?&](?:password|auth|token)=)[^&\s]+/gi, '$1[REDACTED]')
     .replace(/%22/gi, '"');
 }
 
@@ -66,8 +102,13 @@ export function isRedisQuotaCoolingDown(): boolean {
 }
 
 function parseRedisOptions(): RedisOptions | null {
+  const activeUrl = syncRuntimeRedisUrl();
+  const inspection = validateRedisUrl(process.env.REDIS_URL);
+  if (!inspection.valid) {
+    return null;
+  }
   try {
-    const parsed = new URL(env.REDIS_URL);
+    const parsed = new URL(activeUrl);
     if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
       return null;
     }
@@ -146,6 +187,7 @@ function buildRedisClient(name: string, opts: { forPubSub?: boolean } = {}): Red
 }
 
 export function getRedis(): Redis {
+  syncRuntimeRedisUrl();
   if (!sharedRedis) {
     sharedRedis = buildRedisClient('primary');
   }
@@ -153,6 +195,7 @@ export function getRedis(): Redis {
 }
 
 export function getRedisPublisher(): Redis {
+  syncRuntimeRedisUrl();
   if (!sharedPub) {
     sharedPub = buildRedisClient('publisher');
   }
@@ -446,7 +489,7 @@ export async function inspectRedisPolicyAndMemory(): Promise<{
 }
 
 export async function verifyRedisCapabilities(): Promise<{
-  provider: 'redis-cloud' | 'upstash' | 'localhost' | 'custom';
+  provider: RedisProviderKind;
   scheme: 'redis' | 'rediss' | 'unknown';
   tls: boolean;
   evictionPolicy: string | null;
@@ -459,23 +502,26 @@ export async function verifyRedisCapabilities(): Promise<{
   pubsubOk: boolean;
   errors?: string[];
 }> {
-  let provider: 'redis-cloud' | 'upstash' | 'localhost' | 'custom' = 'custom';
-  let scheme: 'redis' | 'rediss' | 'unknown' = 'unknown';
-  let tls = env.REDIS_TLS;
-  try {
-    const parsed = new URL(env.REDIS_URL);
-    scheme = parsed.protocol === 'rediss:' ? 'rediss' : parsed.protocol === 'redis:' ? 'redis' : 'unknown';
-    tls = tls || scheme === 'rediss' || parsed.searchParams.get('tls') === 'true' || parsed.searchParams.get('ssl') === 'true';
-    const host = parsed.hostname.toLowerCase();
-    if (host.includes('redislabs.com') || host.includes('redis-cloud.com') || host.includes('redis.com')) {
-      provider = 'redis-cloud';
-    } else if (host.endsWith('.upstash.io')) {
-      provider = 'upstash';
-    } else if (host === 'localhost' || host === '127.0.0.1' || host === 'redis') {
-      provider = 'localhost';
+  const activeUrl = syncRuntimeRedisUrl();
+  const inspection = validateRedisUrl(process.env.REDIS_URL);
+  let provider: RedisProviderKind = inspection.provider;
+  let scheme: 'redis' | 'rediss' | 'unknown' =
+    inspection.protocol === 'rediss:'
+      ? 'rediss'
+      : inspection.protocol === 'redis:'
+      ? 'redis'
+      : 'unknown';
+  let tls = inspection.tls;
+
+  if (inspection.valid) {
+    try {
+      const parsed = new URL(activeUrl);
+      scheme = parsed.protocol === 'rediss:' ? 'rediss' : parsed.protocol === 'redis:' ? 'redis' : 'unknown';
+      tls = tls || scheme === 'rediss' || parsed.searchParams.get('tls') === 'true' || parsed.searchParams.get('ssl') === 'true';
+      provider = detectRedisProvider(parsed.hostname);
+    } catch {
+      provider = 'invalid';
     }
-  } catch {
-    // Keep defaults
   }
 
   const policy = await inspectRedisPolicyAndMemory();
@@ -565,6 +611,14 @@ let lastWriteProbeError: string | null = null;
 const WRITE_PROBE_CACHE_MS = 60_000;
 
 export async function checkRedisHealth(): Promise<{ ok: boolean; latencyMs?: number; error?: string }> {
+  syncRuntimeRedisUrl();
+  const inspection = validateRedisUrl(process.env.REDIS_URL);
+  if (!inspection.valid) {
+    return {
+      ok: false,
+      error: inspection.issue || 'REDIS_URL is invalid',
+    };
+  }
   if (isRedisQuotaCoolingDown()) {
     return {
       ok: false,

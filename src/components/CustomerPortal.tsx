@@ -60,6 +60,7 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
     Array<{ role: 'user' | 'assistant'; text: string; meta?: string }>
   >([]);
   const mountedRef = useRef(true);
+  const hasLoadedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -69,7 +70,7 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
   }, []);
 
   const loadData = useCallback(async () => {
-    setLoading(true);
+    if (!hasLoadedRef.current) setLoading(true);
     setLoadError(null);
     try {
       const [restRes, ordersRes] = await Promise.all([
@@ -81,16 +82,15 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
       const visibleRestaurants = withMenus.length > 0 ? withMenus : restRes.restaurants;
       setRestaurants(visibleRestaurants);
       setOrders(ordersRes.orders);
-      if (ordersRes.orders.length > 0 && !activeOrderId) {
-        setActiveOrderId(ordersRes.orders[0].id);
-      }
+      setActiveOrderId((prev) => prev || ordersRes.orders[0]?.id || null);
+      hasLoadedRef.current = true;
     } catch (err) {
       if (!mountedRef.current) return;
       setLoadError(err instanceof ApiClientError ? err.message : 'Unable to load customer data');
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [token, activeOrderId]);
+  }, [token]);
 
   useEffect(() => {
     void loadData();
@@ -119,6 +119,24 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
         setLiveTrack((prev) => ({
           order_id: parsed.order_id ?? activeOrderId,
           status: parsed.status ?? prev?.status ?? 'PLACED',
+          payment_status:
+            parsed.payment_status !== undefined ? parsed.payment_status : prev?.payment_status ?? null,
+          restaurant_name:
+            parsed.restaurant_name !== undefined ? parsed.restaurant_name : prev?.restaurant_name ?? null,
+          restaurant_address:
+            parsed.restaurant_address !== undefined
+              ? parsed.restaurant_address
+              : prev?.restaurant_address ?? null,
+          restaurant_lat:
+            parsed.restaurant_lat !== undefined ? parsed.restaurant_lat : prev?.restaurant_lat ?? null,
+          restaurant_lng:
+            parsed.restaurant_lng !== undefined ? parsed.restaurant_lng : prev?.restaurant_lng ?? null,
+          delivery_address:
+            parsed.delivery_address !== undefined ? parsed.delivery_address : prev?.delivery_address ?? null,
+          delivery_lat:
+            parsed.delivery_lat !== undefined ? parsed.delivery_lat : prev?.delivery_lat ?? null,
+          delivery_lng:
+            parsed.delivery_lng !== undefined ? parsed.delivery_lng : prev?.delivery_lng ?? null,
           rider_id: parsed.rider_id !== undefined ? parsed.rider_id : prev?.rider_id ?? null,
           rider_name: parsed.rider_name !== undefined ? parsed.rider_name : prev?.rider_name ?? null,
           rider_online:
@@ -179,6 +197,57 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
       if (mountedRef.current) setTrackState('idle');
     };
   }, [activeOrderId, token]);
+
+  // Fallback HTTP sync when SSE is reconnecting (e.g. proxy drop or expired session detection)
+  useEffect(() => {
+    if (!activeOrderId || trackState !== 'reconnecting') return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const detail = await apiRequest<
+          OrderSummary & {
+            rider_online?: boolean | null;
+            last_seen_at?: string | null;
+            eta_seconds?: number | null;
+            distance_remaining_km?: number | null;
+            assignment?: (NonNullable<OrderSummary['assignment']> & { lastLat?: number | null; lastLng?: number | null }) | null;
+          }
+        >(`/api/orders/${encodeURIComponent(activeOrderId)}`, { token });
+        if (!active || !mountedRef.current) return;
+        setOrders((prev) =>
+          prev.map((o) => (o.id === detail.id ? { ...o, ...detail, items: detail.items ?? o.items } : o))
+        );
+        setLiveTrack((prev) => ({
+          order_id: detail.id,
+          status: detail.status,
+          payment_status: detail.paymentStatus,
+          restaurant_name: detail.restaurantName ?? prev?.restaurant_name ?? null,
+          restaurant_address: detail.restaurantAddress ?? prev?.restaurant_address ?? null,
+          restaurant_lat: detail.restaurantLat ?? prev?.restaurant_lat ?? null,
+          restaurant_lng: detail.restaurantLng ?? prev?.restaurant_lng ?? null,
+          delivery_address: detail.deliveryAddress,
+          delivery_lat: detail.deliveryLat,
+          delivery_lng: detail.deliveryLng,
+          rider_id: detail.assignment?.riderId ?? null,
+          rider_name: detail.assignment?.riderName ?? null,
+          rider_online: detail.rider_online ?? null,
+          last_seen_at: detail.last_seen_at ?? null,
+          lat: detail.rider_online === false ? null : detail.assignment?.lastLat ?? null,
+          lng: detail.rider_online === false ? null : detail.assignment?.lastLng ?? null,
+          eta_seconds: detail.eta_seconds ?? null,
+          distance_remaining_km: detail.distance_remaining_km ?? null,
+          updated_at: new Date().toISOString(),
+        }));
+      } catch {
+        // 401 handled globally by unauthorizedHandler; keep retrying transient network failures
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 8000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [activeOrderId, trackState, token]);
 
   const activeOrder = useMemo(
     () => orders.find((o) => o.id === activeOrderId) ?? null,
@@ -252,8 +321,9 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
         idempotencyKey
       );
       setCart([]);
-      setOrders((prev) => [order, ...prev]);
+      setOrders((prev) => [order, ...prev.filter((o) => o.id !== order.id)]);
       setActiveOrderId(order.id);
+      setSupportMessages([]);
       setTab('orders');
       onToast('success', `Order ${order.id.slice(0, 8)} placed. Awaiting signed payment webhook.`);
     } catch (err) {
@@ -270,7 +340,20 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
         token,
         body: { status: 'CANCELLED', reason: 'Cancelled by customer' },
       });
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                ...updated,
+                items: updated.items ?? o.items,
+                restaurantLat: updated.restaurantLat ?? o.restaurantLat,
+                restaurantLng: updated.restaurantLng ?? o.restaurantLng,
+                restaurantAddress: updated.restaurantAddress ?? o.restaurantAddress,
+              }
+            : o
+        )
+      );
       onToast('info', `Order ${orderId.slice(0, 8)} cancelled.`);
     } catch (err) {
       onToast('error', err instanceof ApiClientError ? err.message : 'Cannot cancel order');
@@ -312,32 +395,46 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
 
   const trackingPins: MapPin[] = useMemo(() => {
     if (!activeOrder) return [];
-    const pins: MapPin[] = [
-      {
+    const pins: MapPin[] = [];
+
+    const custLat = liveTrack?.delivery_lat ?? activeOrder.deliveryLat;
+    const custLng = liveTrack?.delivery_lng ?? activeOrder.deliveryLng;
+    if (Number.isFinite(custLat) && Number.isFinite(custLng)) {
+      pins.push({
         id: 'customer',
-        lat: activeOrder.deliveryLat,
-        lng: activeOrder.deliveryLng,
+        lat: custLat,
+        lng: custLng,
         kind: 'customer',
         label: 'Delivery Pin',
-        detail: activeOrder.deliveryAddress,
-      },
-    ];
-    const rest = restaurants.find((r) => r.id === activeOrder.restaurantId);
-    if (rest) {
-      pins.push({
-        id: 'restaurant',
-        lat: rest.lat,
-        lng: rest.lng,
-        kind: 'restaurant',
-        label: rest.name,
-        detail: rest.address,
+        detail: liveTrack?.delivery_address || activeOrder.deliveryAddress,
       });
     }
+
+    const restFallback = restaurants.find((r) => r.id === activeOrder.restaurantId);
+    const restLat = liveTrack?.restaurant_lat ?? activeOrder.restaurantLat ?? restFallback?.lat;
+    const restLng = liveTrack?.restaurant_lng ?? activeOrder.restaurantLng ?? restFallback?.lng;
+    const restName =
+      liveTrack?.restaurant_name || activeOrder.restaurantName || restFallback?.name || 'Partner Kitchen';
+    const restAddress =
+      liveTrack?.restaurant_address || activeOrder.restaurantAddress || restFallback?.address || '';
+    if (restLat != null && restLng != null && Number.isFinite(restLat) && Number.isFinite(restLng)) {
+      pins.push({
+        id: 'restaurant',
+        lat: restLat,
+        lng: restLng,
+        kind: 'restaurant',
+        label: restName,
+        detail: restAddress,
+      });
+    }
+
     if (
       liveTrack &&
       liveTrack.rider_online !== false &&
       liveTrack.lat != null &&
-      liveTrack.lng != null
+      liveTrack.lng != null &&
+      Number.isFinite(liveTrack.lat) &&
+      Number.isFinite(liveTrack.lng)
     ) {
       pins.push({
         id: 'rider',
@@ -600,9 +697,11 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
                           : 'Live tracking idle'}
                         {liveTrack?.rider_id && liveTrack.rider_online === false
                           ? ' · Rider offline (location unavailable)'
+                          : liveTrack?.rider_id && (liveTrack.lat == null || liveTrack.lng == null)
+                          ? ` · Rider: ${liveTrack.rider_name || 'Assigned'} (GPS pending)`
                           : liveTrack?.rider_name
                           ? ` · Rider: ${liveTrack.rider_name}`
-                          : ''}
+                          : ' · Awaiting rider assignment'}
                       </p>
                     </div>
                     <div className="text-right">

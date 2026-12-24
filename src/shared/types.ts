@@ -154,6 +154,9 @@ export interface OrderSummary {
   customerId: string;
   restaurantId: string;
   restaurantName?: string;
+  restaurantAddress?: string | null;
+  restaurantLat?: number | null;
+  restaurantLng?: number | null;
   deliveryLat: number;
   deliveryLng: number;
   deliveryAddress: string;
@@ -183,6 +186,14 @@ export interface OrderSummary {
 export interface TrackingEventPayload {
   order_id: string;
   status: OrderStatus;
+  payment_status?: PaymentStatus | string | null;
+  restaurant_name?: string | null;
+  restaurant_address?: string | null;
+  restaurant_lat?: number | null;
+  restaurant_lng?: number | null;
+  delivery_address?: string | null;
+  delivery_lat?: number | null;
+  delivery_lng?: number | null;
   rider_id: string | null;
   rider_name?: string | null;
   rider_online?: boolean | null;

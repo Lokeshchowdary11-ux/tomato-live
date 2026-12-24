@@ -18,6 +18,7 @@ export function RestaurantPortal({ token, user, onToast }: RestaurantPortalProps
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const hasLoadedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -34,7 +35,7 @@ export function RestaurantPortal({ token, user, onToast }: RestaurantPortalProps
       setError('No restaurant profile attached to this account.');
       return;
     }
-    setLoading(true);
+    if (!hasLoadedRef.current) setLoading(true);
     setError(null);
     try {
       const res = await apiRequest<{ orders: OrderSummary[] }>(
@@ -43,6 +44,7 @@ export function RestaurantPortal({ token, user, onToast }: RestaurantPortalProps
       );
       if (!mountedRef.current) return;
       setOrders(res.orders);
+      hasLoadedRef.current = true;
     } catch (err) {
       if (!mountedRef.current) return;
       setError(err instanceof ApiClientError ? err.message : 'Unable to fetch restaurant orders');

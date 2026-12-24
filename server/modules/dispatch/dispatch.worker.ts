@@ -11,6 +11,7 @@ import {
   isRedisQuotaError,
   markRedisQuotaExceeded,
   publishTrackingEvent,
+  redactRedisError,
   REDIS_KEYS,
 } from '../../lib/redis.ts';
 import { env } from '../../config/env.ts';
@@ -571,6 +572,30 @@ export interface StartedWorkers {
   stop: () => Promise<void>;
 }
 
+export interface DispatchWorkerStatus {
+  running: boolean;
+  pausedForQuota: boolean;
+  lastRecoveryAt: string | null;
+  lastRecoveredOrders: number;
+  lastRecoveredOffers: number;
+  lastRelayedOutbox: number;
+  lastError: string | null;
+}
+
+const workerStatus: DispatchWorkerStatus = {
+  running: false,
+  pausedForQuota: false,
+  lastRecoveryAt: null,
+  lastRecoveredOrders: 0,
+  lastRecoveredOffers: 0,
+  lastRelayedOutbox: 0,
+  lastError: null,
+};
+
+export function getDispatchWorkerStatus(): DispatchWorkerStatus {
+  return { ...workerStatus };
+}
+
 export function startDispatchWorkers(): StartedWorkers {
   const connection = getBullMQConnectionOptions();
 
@@ -592,28 +617,49 @@ export function startDispatchWorkers(): StartedWorkers {
     }
   );
 
+  workerStatus.running = true;
+  workerStatus.pausedForQuota = false;
+  workerStatus.lastError = null;
+
   let workersPausedForQuota = false;
   let quotaResumeTimer: NodeJS.Timeout | null = null;
+  let stopped = false;
+
+  const scheduleQuotaResumeCheck = () => {
+    if (stopped || quotaResumeTimer) return;
+    quotaResumeTimer = setTimeout(async () => {
+      quotaResumeTimer = null;
+      if (stopped || !workersPausedForQuota) return;
+      const health = await checkRedisHealth();
+      if (health.ok) {
+        workersPausedForQuota = false;
+        workerStatus.pausedForQuota = false;
+        workerStatus.lastError = null;
+        dispatchWorker.resume();
+        expiryWorker.resume();
+        logger.info('dispatch_workers_resumed_after_redis_recovery');
+        void recoverPendingDispatchState();
+      } else {
+        workerStatus.lastError = health.error ? redactRedisError(health.error) : 'Redis unavailable';
+        scheduleQuotaResumeCheck();
+      }
+    }, 60000);
+  };
 
   const handleWorkerRedisError = (workerName: string, err: Error) => {
+    const safeMsg = redactRedisError(err.message);
+    workerStatus.lastError = safeMsg;
     if (isRedisQuotaError(err)) {
       markRedisQuotaExceeded(workerName, err.message);
       if (!workersPausedForQuota) {
         workersPausedForQuota = true;
+        workerStatus.pausedForQuota = true;
         void Promise.allSettled([dispatchWorker.pause(), expiryWorker.pause()]);
-        quotaResumeTimer = setTimeout(async () => {
-          quotaResumeTimer = null;
-          const health = await checkRedisHealth();
-          if (health.ok) {
-            workersPausedForQuota = false;
-            dispatchWorker.resume();
-            expiryWorker.resume();
-          }
-        }, 305000);
+        scheduleQuotaResumeCheck();
       }
       return;
     }
-    logger.warn(`${workerName}_error`, { error: err.message });
+    logger.warn(`${workerName}_error`, { error: safeMsg });
   };
 
   dispatchWorker.on('error', (err) => handleWorkerRedisError('dispatch_worker', err));
@@ -623,7 +669,7 @@ export function startDispatchWorkers(): StartedWorkers {
     logger.error('dispatch_worker_job_failed', {
       jobId: job?.id,
       orderId: job?.data?.orderId,
-      error: err.message,
+      error: redactRedisError(err.message),
     });
   });
 
@@ -631,7 +677,7 @@ export function startDispatchWorkers(): StartedWorkers {
     logger.error('expiry_worker_job_failed', {
       jobId: job?.id,
       offerId: job?.data?.offerId,
-      error: err.message,
+      error: redactRedisError(err.message),
     });
   });
 
@@ -713,6 +759,11 @@ export function startDispatchWorkers(): StartedWorkers {
         );
       }
 
+      workerStatus.lastRecoveryAt = new Date().toISOString();
+      workerStatus.lastRelayedOutbox = relayed;
+      workerStatus.lastRecoveredOrders = recoveredOrders;
+      workerStatus.lastRecoveredOffers = pendingOffers.length;
+
       if (relayed > 0 || recoveredOrders > 0 || pendingOffers.length > 0) {
         logger.info('dispatch_recovery_completed', {
           relayedOutbox: relayed,
@@ -722,7 +773,7 @@ export function startDispatchWorkers(): StartedWorkers {
       }
     } catch (err) {
       logger.warn('dispatch_recovery_failed', {
-        error: err instanceof Error ? err.message : String(err),
+        error: err instanceof Error ? redactRedisError(err.message) : String(err),
       });
     } finally {
       isRecovering = false;
@@ -735,7 +786,9 @@ export function startDispatchWorkers(): StartedWorkers {
   const outboxTimer = setInterval(() => {
     if (workersPausedForQuota || isRedisQuotaCoolingDown()) return;
     relayPendingOutboxEvents().catch((err) => {
-      logger.warn('outbox_relay_error', { error: err instanceof Error ? err.message : String(err) });
+      logger.warn('outbox_relay_error', {
+        error: err instanceof Error ? redactRedisError(err.message) : String(err),
+      });
     });
   }, 3000);
 
@@ -744,6 +797,9 @@ export function startDispatchWorkers(): StartedWorkers {
     expiryWorker,
     outboxTimer,
     stop: async () => {
+      stopped = true;
+      workerStatus.running = false;
+      workerStatus.pausedForQuota = false;
       clearInterval(outboxTimer);
       if (quotaResumeTimer) clearTimeout(quotaResumeTimer);
       await Promise.all([dispatchWorker.close(), expiryWorker.close()]);

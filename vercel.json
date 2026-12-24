@@ -26,6 +26,10 @@
       "destination": "https://tomato-live.ai.studio/docs"
     },
     {
+      "source": "/docs/",
+      "destination": "https://tomato-live.ai.studio/docs/"
+    },
+    {
       "source": "/docs/:path*",
       "destination": "https://tomato-live.ai.studio/docs/:path*"
     },

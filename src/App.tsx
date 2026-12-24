@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Moon, Sun, LogOut } from 'lucide-react';
-import { fetchReadiness, type AuthUser, type ReadinessState } from './lib/api.ts';
+import { fetchReadiness, setUnauthorizedHandler, type AuthUser, type ReadinessState } from './lib/api.ts';
 import type { UserRole } from './shared/types.ts';
 import { LandingPage } from './components/LandingPage.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
@@ -43,6 +43,22 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
   }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler((code) => {
+      setToken(null);
+      setUser(null);
+      setView('landing');
+      setAuthModal({ open: true, mode: 'login', role: 'CUSTOMER' });
+      pushToast(
+        'info',
+        code === 'TOKEN_EXPIRED'
+          ? 'Your session has expired. Please sign in again.'
+          : 'Your session is no longer valid. Please sign in again.'
+      );
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [pushToast]);
 
   const handleAuthenticated = (nextToken: string, nextUser: AuthUser) => {
     setToken(nextToken);

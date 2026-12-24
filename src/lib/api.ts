@@ -227,6 +227,13 @@ export class ApiClientError extends Error {
 const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || '';
 const API_BASE_URL = RAW_API_BASE.replace(/\/+$/, '');
 
+type UnauthorizedHandler = (code: string, message: string) => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
 export function apiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
@@ -268,11 +275,16 @@ export async function apiRequest<T>(
 
   if (!res.ok) {
     const errObj = (json as { error?: { code?: string; message?: string } })?.error;
-    throw new ApiClientError(
-      res.status,
-      errObj?.code || `HTTP_${res.status}`,
-      errObj?.message || `Request failed with status ${res.status}`
-    );
+    const code = errObj?.code || `HTTP_${res.status}`;
+    const message = errObj?.message || `Request failed with status ${res.status}`;
+    if (
+      res.status === 401 &&
+      Boolean(options.token) &&
+      (code === 'TOKEN_EXPIRED' || code === 'INVALID_TOKEN' || code === 'UNAUTHORIZED')
+    ) {
+      unauthorizedHandler?.(code, message);
+    }
+    throw new ApiClientError(res.status, code, message);
   }
 
   return json as T;

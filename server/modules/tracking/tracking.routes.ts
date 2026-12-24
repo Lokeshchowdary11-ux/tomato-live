@@ -21,7 +21,7 @@ trackingRouter.get(
     const order = await prisma.order.findUnique({
       where: { id: orderId },
       include: {
-        restaurant: { select: { name: true, lat: true, lng: true } },
+        restaurant: { select: { name: true, address: true, lat: true, lng: true } },
         assignment: {
           include: {
             rider: {
@@ -153,6 +153,14 @@ trackingRouter.get(
     const snapshot: TrackingEventPayload = {
       order_id: order.id,
       status: order.status,
+      payment_status: order.paymentStatus,
+      restaurant_name: order.restaurant.name,
+      restaurant_address: order.restaurant.address,
+      restaurant_lat: order.restaurant.lat,
+      restaurant_lng: order.restaurant.lng,
+      delivery_address: order.deliveryAddress,
+      delivery_lat: order.deliveryLat,
+      delivery_lng: order.deliveryLng,
       rider_id: order.assignment?.riderId ?? null,
       rider_name: order.assignment?.rider?.user?.name ?? null,
       rider_online: order.assignment?.riderId ? riderLocation.isOnline : null,

@@ -56,8 +56,8 @@ export function AdminPortal({ token, onToast }: AdminPortalProps) {
       const res = await apiRequest<AdminOverviewDTO>('/api/analytics/overview', { token });
       if (!mountedRef.current) return;
       setData(res);
-      if (res.map.restaurants.length > 0 && !selectedRestId) {
-        setSelectedRestId(res.map.restaurants[0].id);
+      if (res.map.restaurants.length > 0) {
+        setSelectedRestId((prev) => prev || res.map.restaurants[0].id);
       }
     } catch (err) {
       if (!mountedRef.current) return;

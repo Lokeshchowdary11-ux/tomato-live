@@ -9,6 +9,7 @@ import { logger } from './lib/logger.ts';
 import { metrics } from './lib/metrics.ts';
 import { checkPostgresHealth } from './lib/prisma.ts';
 import { checkRedisHealth, verifyRedisCapabilities } from './lib/redis.ts';
+import { getDispatchWorkerStatus } from './modules/dispatch/dispatch.worker.ts';
 import { isEmailDeliveryConfigured } from './lib/mailer.ts';
 import { openApiSpec } from './openapi.ts';
 import { authRouter } from './modules/auth/auth.routes.ts';
@@ -42,6 +43,15 @@ export function createApp() {
       cors({
         origin: allowedOrigins,
         credentials: false,
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: [
+          'Authorization',
+          'Content-Type',
+          'Idempotency-Key',
+          'X-Request-Id',
+          'X-Signature',
+          'X-Admin-Bootstrap-Key',
+        ],
       })
     );
   }
@@ -116,6 +126,7 @@ export function createApp() {
         postgres,
         redis,
         ...(redisCapabilities ? { redis_capabilities: redisCapabilities } : {}),
+        ...(includeDetails ? { worker: getDispatchWorkerStatus() } : {}),
         gemini_configured: Boolean(env.GEMINI_API_KEY),
         email_configured: isEmailDeliveryConfigured(),
         payment_webhook_configured: Boolean(env.PAYMENT_WEBHOOK_SECRET),

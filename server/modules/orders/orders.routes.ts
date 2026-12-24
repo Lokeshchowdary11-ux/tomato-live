@@ -41,7 +41,7 @@ function serializeOrder(order: {
   pickedUpAt: Date | null;
   deliveredAt: Date | null;
   cancelledAt: Date | null;
-  restaurant?: { name: string; lat?: number; lng?: number } | null;
+  restaurant?: { name: string; lat?: number | null; lng?: number | null; address?: string | null } | null;
   items?: Array<{ id: string; menuItemId: string | null; name: string; quantity: number; unitPrice: Prisma.Decimal | number | string }>;
   assignment?: {
     id: string;
@@ -61,6 +61,9 @@ function serializeOrder(order: {
     customerId: order.customerId,
     restaurantId: order.restaurantId,
     restaurantName: order.restaurant?.name,
+    ...(order.restaurant?.address !== undefined ? { restaurantAddress: order.restaurant.address } : {}),
+    ...(order.restaurant?.lat !== undefined ? { restaurantLat: order.restaurant.lat } : {}),
+    ...(order.restaurant?.lng !== undefined ? { restaurantLng: order.restaurant.lng } : {}),
     deliveryLat: order.deliveryLat,
     deliveryLng: order.deliveryLng,
     deliveryAddress: order.deliveryAddress,
@@ -145,7 +148,7 @@ ordersRouter.get(
     const orders = await prisma.order.findMany({
       where,
       include: {
-        restaurant: { select: { name: true, lat: true, lng: true } },
+        restaurant: { select: { name: true, lat: true, lng: true, address: true } },
         items: true,
         assignment: {
           include: {
@@ -202,6 +205,9 @@ ordersRouter.post(
         cust_address: string | null;
         rest_exists: boolean;
         rest_name: string | null;
+        rest_address: string | null;
+        rest_lat: number | null;
+        rest_lng: number | null;
         menu_items: Array<{ id: string; name: string; price: string }> | null;
         existing_order_id: string | null;
         existing_payload_hash: string | null;
@@ -214,6 +220,9 @@ ordersRouter.post(
         c."address" AS "cust_address",
         (r."id" IS NOT NULL) AS "rest_exists",
         r."name" AS "rest_name",
+        r."address" AS "rest_address",
+        r."lat" AS "rest_lat",
+        r."lng" AS "rest_lng",
         COALESCE(
           (
             SELECT jsonb_agg(jsonb_build_object('id', m."id", 'name', m."name", 'price', m."price"::text))
@@ -244,6 +253,9 @@ ordersRouter.post(
     };
     const restaurant = {
       name: preflight.rest_name,
+      address: preflight.rest_address,
+      lat: preflight.rest_lat,
+      lng: preflight.rest_lng,
       menuItems: preflight.menu_items ?? [],
     };
 
@@ -343,7 +355,7 @@ ordersRouter.post(
       const existingOrder = await prisma.order.findUnique({
         where: { id: preflight.existing_order_id },
         include: {
-          restaurant: { select: { name: true } },
+          restaurant: { select: { name: true, lat: true, lng: true, address: true } },
           items: true,
           assignment: true,
         },
@@ -360,7 +372,7 @@ ordersRouter.post(
         include: {
           order: {
             include: {
-              restaurant: { select: { name: true } },
+              restaurant: { select: { name: true, lat: true, lng: true, address: true } },
               items: true,
               assignment: true,
             },
@@ -451,7 +463,12 @@ ordersRouter.post(
       paymentStatus: 'PENDING',
       customerId,
       restaurantId,
-      restaurant: { name: restaurant.name },
+      restaurant: {
+        name: restaurant.name,
+        address: restaurant.address,
+        lat: restaurant.lat,
+        lng: restaurant.lng,
+      },
       deliveryLat,
       deliveryLng,
       deliveryAddress,
@@ -605,6 +622,7 @@ ordersRouter.post(
         customer_id: string | null;
         restaurant_id: string | null;
         restaurant_name: string | null;
+        restaurant_address: string | null;
         restaurant_lat: number | null;
         restaurant_lng: number | null;
         delivery_lat: number | null;
@@ -782,6 +800,7 @@ ordersRouter.post(
         u."customerId" AS "customer_id",
         u."restaurantId" AS "restaurant_id",
         rest."name" AS "restaurant_name",
+        rest."address" AS "restaurant_address",
         rest."lat" AS "restaurant_lat",
         rest."lng" AS "restaurant_lng",
         u."deliveryLat" AS "delivery_lat",
@@ -916,7 +935,12 @@ ordersRouter.post(
         customerId: row.customer_id!,
         restaurantId: row.restaurant_id!,
         restaurant: row.restaurant_name
-          ? { name: row.restaurant_name, lat: row.restaurant_lat ?? undefined, lng: row.restaurant_lng ?? undefined }
+          ? {
+              name: row.restaurant_name,
+              address: row.restaurant_address,
+              lat: row.restaurant_lat ?? undefined,
+              lng: row.restaurant_lng ?? undefined,
+            }
           : null,
         deliveryLat: row.delivery_lat!,
         deliveryLng: row.delivery_lng!,

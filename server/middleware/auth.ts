@@ -50,7 +50,8 @@ function extractBearerToken(req: Request): string | null {
     if (token.length > 0) return token;
   }
   // Support SSE EventSource query param ONLY on /track routes when header cannot be set by browser EventSource
-  if (req.path.endsWith('/track') && typeof req.query.token === 'string' && req.query.token.trim().length > 0) {
+  const normalizedPath = req.path.replace(/\/+$/, '');
+  if (normalizedPath.endsWith('/track') && typeof req.query.token === 'string' && req.query.token.trim().length > 0) {
     return req.query.token.trim();
   }
   return null;

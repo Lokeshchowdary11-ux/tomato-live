@@ -5,23 +5,45 @@ import crypto from 'crypto';
 // Production deployments must configure JWT_SECRET explicitly.
 const runtimeJwtFallback = crypto.randomBytes(32).toString('hex');
 
+function stripOuterQuotes(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:["'`]|%22|%27)+/gi, '')
+    .replace(/(?:["'`]|%22|%27)+$/gi, '')
+    .trim();
+}
+
 function stripWrappingQuotesAndEnvPrefix(raw: string, varName: string): string {
-  let s = raw.trim();
-  // Strip accidental `export VAR=` or `VAR=` prefix when copied from a .env snippet
+  let s = stripOuterQuotes(raw);
+  // Strip accidental `export VAR=` or `VAR=` prefix when copied from a .env snippet (even inside quotes)
   const exportPrefix = new RegExp(`^export\\s+${varName}\\s*=\\s*`, 'i');
   const varPrefix = new RegExp(`^${varName}\\s*=\\s*`, 'i');
   s = s.replace(exportPrefix, '').replace(varPrefix, '').trim();
   // Strip accidental `redis-cli ... -u ` prefix when copied from provider console
   if (varName === 'REDIS_URL') {
-    const cliMatch = s.match(/-u\s+(.+)$/i);
+    const cliMatch = s.match(/redis-cli\b.*?\s-u\s+(.+)$/i);
     if (cliMatch) s = cliMatch[1].trim();
+    s = s.replace(/;+\s*$/, '').trim();
   }
-  // Strip literal or URL-encoded wrapping quotes
-  s = s.replace(/^(?:["'`]|%22|%27)+/gi, '').replace(/(?:["'`]|%22|%27)+$/gi, '').trim();
+  s = stripOuterQuotes(s);
+  if (varName === 'REDIS_URL') {
+    s = s.replace(/;+\s*$/, '').trim();
+  }
   return s;
 }
 
-function normalizeRedisUrl(raw: string | undefined): string {
+export type RedisProviderKind = 'redis-cloud' | 'upstash' | 'localhost' | 'custom' | 'invalid';
+
+export interface RedisUrlInspection {
+  configured: boolean;
+  valid: boolean;
+  protocol: 'redis:' | 'rediss:' | 'unknown';
+  tls: boolean;
+  provider: RedisProviderKind;
+  issue?: string;
+}
+
+export function normalizeRedisUrl(raw: string | undefined): string {
   if (!raw) return 'redis://localhost:6379';
   let s = stripWrappingQuotesAndEnvPrefix(raw, 'REDIS_URL');
   if (!s) return 'redis://localhost:6379';
@@ -39,6 +61,106 @@ function normalizeRedisUrl(raw: string | undefined): string {
   }
 
   return s;
+}
+
+export function getRuntimeRedisUrl(): string {
+  return normalizeRedisUrl(process.env.REDIS_URL);
+}
+
+export function detectRedisProvider(hostname: string): Exclude<RedisProviderKind, 'invalid'> {
+  const host = hostname.toLowerCase();
+  if (
+    host.includes('redislabs.com') ||
+    host.includes('redis-cloud.com') ||
+    host.includes('redis.com') ||
+    host.includes('redis.cloud') ||
+    host.includes('redis.io')
+  ) {
+    return 'redis-cloud';
+  }
+  if (host.endsWith('.upstash.io')) {
+    return 'upstash';
+  }
+  if (host === 'localhost' || host === '127.0.0.1' || host === 'redis') {
+    return 'localhost';
+  }
+  return 'custom';
+}
+
+export function validateRedisUrl(raw: string | undefined): RedisUrlInspection {
+  const configured = Boolean(raw && raw.trim().length > 0);
+  const normalized = normalizeRedisUrl(raw);
+  const forceTls = String(process.env.REDIS_TLS || 'false').toLowerCase() === 'true';
+
+  if (/\s/.test(normalized)) {
+    return {
+      configured,
+      valid: false,
+      protocol: 'unknown',
+      tls: forceTls,
+      provider: 'invalid',
+      issue: 'REDIS_URL contains unexpected whitespace after normalization',
+    };
+  }
+
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
+      return {
+        configured,
+        valid: false,
+        protocol: 'unknown',
+        tls: forceTls,
+        provider: 'invalid',
+        issue: 'REDIS_URL must use redis:// or rediss:// protocol',
+      };
+    }
+    if (!parsed.hostname || /^redis_url=/i.test(parsed.hostname)) {
+      return {
+        configured,
+        valid: false,
+        protocol: parsed.protocol,
+        tls: forceTls || parsed.protocol === 'rediss:',
+        provider: 'invalid',
+        issue: 'REDIS_URL is missing a valid hostname',
+      };
+    }
+    if (parsed.port) {
+      const portNum = Number(parsed.port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return {
+          configured,
+          valid: false,
+          protocol: parsed.protocol,
+          tls: forceTls || parsed.protocol === 'rediss:',
+          provider: 'invalid',
+          issue: 'REDIS_URL port must be between 1 and 65535',
+        };
+      }
+    }
+    const tls =
+      forceTls ||
+      parsed.protocol === 'rediss:' ||
+      parsed.searchParams.get('tls') === 'true' ||
+      parsed.searchParams.get('ssl') === 'true';
+
+    return {
+      configured,
+      valid: true,
+      protocol: parsed.protocol,
+      tls,
+      provider: detectRedisProvider(parsed.hostname),
+    };
+  } catch {
+    return {
+      configured,
+      valid: false,
+      protocol: 'unknown',
+      tls: forceTls,
+      provider: 'invalid',
+      issue: 'REDIS_URL is not a valid connection URI',
+    };
+  }
 }
 
 function normalizeDatabaseUrl(raw: string | undefined): string {
