@@ -118,9 +118,14 @@ model Restaurant {
   name        String
   cuisine     String     @default("Contemporary")
   address     String
+  area        String?
+  city        String     @default("Guntur")
   lat         Float
   lng         Float
   imageUrl    String?
+  rating      Float      @default(4.3)
+  ratingCount Int        @default(120)
+  offerText   String?
   isOpen      Boolean    @default(true)
   avgPrepMins Int        @default(18)
   createdAt   DateTime   @default(now())
@@ -132,25 +137,47 @@ model Restaurant {
 
   @@index([isOpen])
   @@index([lat, lng])
+  @@index([rating])
+  @@index([city, isOpen])
 }
 
 model MenuItem {
-  id           String   @id @default(uuid())
-  restaurantId String
-  name         String
-  description  String   @default("")
-  category     String   @default("Signature")
+  id               String   @id @default(uuid())
+  restaurantId     String
+  name             String
+  description      String   @default("")
+  category         String   @default("Signature")
   // Monetary unit: integer INR/currency major units matching API contract (documented in README & OpenAPI)
-  price        Decimal  @db.Decimal(10, 2)
-  imageUrl     String?
-  isAvailable  Boolean  @default(true)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  price            Decimal  @db.Decimal(10, 2)
+  originalPrice    Decimal? @db.Decimal(10, 2)
+  offerDiscountPct Int      @default(0)
+  imageUrl         String?
+  isVeg            Boolean  @default(true)
+  rating           Float    @default(4.2)
+  ratingCount      Int      @default(45)
+  prepTimeMins     Int      @default(20)
+  isBestseller     Boolean  @default(false)
+  isPopular        Boolean  @default(false)
+  isRecommended    Boolean  @default(false)
+  tags             String[] @default([])
+  isAvailable      Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
   restaurant Restaurant  @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
   orderItems OrderItem[]
 
   @@index([restaurantId, isAvailable])
+  @@index([category])
+  @@index([isAvailable, category])
+  @@index([isAvailable, isVeg])
+  @@index([isAvailable, price])
+  @@index([isAvailable, rating])
+  @@index([isAvailable, isBestseller])
+  @@index([isAvailable, isPopular])
+  @@index([isAvailable, isRecommended])
+  @@index([isAvailable, offerDiscountPct])
+  @@index([name])
 }
 
 model Rider {

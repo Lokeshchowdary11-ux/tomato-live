@@ -183,7 +183,7 @@ export default function App() {
           ) : view === 'RIDER' ? (
             <RiderPortal token={token} user={user} onToast={pushToast} />
           ) : (
-            <AdminPortal token={token} user={user} />
+            <AdminPortal token={token} user={user} onToast={pushToast} />
           )}
         </ErrorBoundary>
       </main>

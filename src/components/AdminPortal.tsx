@@ -18,18 +18,29 @@ import {
 import { formatCurrency } from '../shared/types.ts';
 import { LiveMap, type MapPin } from './LiveMap.tsx';
 import { EmptyNotice, SkeletonRows } from './UiPrimitives.tsx';
+import { MenuManager } from './MenuManager.tsx';
 
 interface AdminPortalProps {
   token: string;
   user: AuthUser;
+  onToast?: (kind: 'success' | 'error' | 'info', text: string) => void;
 }
 
-export function AdminPortal({ token }: AdminPortalProps) {
+export function AdminPortal({ token, onToast }: AdminPortalProps) {
+  const [tab, setTab] = useState<'overview' | 'menu'>('overview');
+  const [selectedRestId, setSelectedRestId] = useState<string>('');
   const [data, setData] = useState<AdminOverviewDTO | null>(null);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+
+  const notify = useCallback(
+    (kind: 'success' | 'error' | 'info', text: string) => {
+      if (onToast) onToast(kind, text);
+    },
+    [onToast]
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -45,6 +56,9 @@ export function AdminPortal({ token }: AdminPortalProps) {
       const res = await apiRequest<AdminOverviewDTO>('/api/analytics/overview', { token });
       if (!mountedRef.current) return;
       setData(res);
+      if (res.map.restaurants.length > 0 && !selectedRestId) {
+        setSelectedRestId(res.map.restaurants[0].id);
+      }
     } catch (err) {
       if (!mountedRef.current) return;
       setError(err instanceof ApiClientError ? err.message : 'Unable to fetch operations overview');
@@ -103,15 +117,81 @@ export function AdminPortal({ token }: AdminPortalProps) {
             Live metrics aggregated directly from PostgreSQL and Redis GEO. No fabricated statistics.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadOverview()}
-          className="inline-flex items-center gap-2 rounded-lg border border-neutral-300 dark:border-neutral-700 px-3.5 py-2 text-xs font-semibold hover:bg-neutral-50 dark:hover:bg-neutral-900"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh Metrics
-        </button>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 rounded-lg bg-neutral-100 dark:bg-neutral-800 p-1">
+            <button
+              type="button"
+              onClick={() => setTab('overview')}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                tab === 'overview'
+                  ? 'bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-400'
+              }`}
+            >
+              Overview
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('menu')}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                tab === 'menu'
+                  ? 'bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-400'
+              }`}
+            >
+              Menu &amp; Restaurants ({data?.map.restaurants.length ?? 0})
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadOverview()}
+            className="inline-flex items-center gap-2 rounded-lg border border-neutral-300 dark:border-neutral-700 px-3.5 py-2 text-xs font-semibold hover:bg-neutral-50 dark:hover:bg-neutral-900"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh Metrics
+          </button>
+        </div>
       </div>
+
+      {tab === 'menu' && (
+        <div className="mt-6 space-y-5">
+          {data && data.map.restaurants.length > 0 ? (
+            <>
+              <div className="flex flex-wrap items-center gap-3 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4">
+                <label className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
+                  Select Restaurant:
+                </label>
+                <select
+                  value={selectedRestId}
+                  onChange={(e) => setSelectedRestId(e.target.value)}
+                  className="min-w-[240px] flex-1 max-w-md rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 px-3 py-2 text-xs font-medium"
+                >
+                  {data.map.restaurants.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} — {r.cuisine}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {selectedRestId && (
+                <MenuManager
+                  token={token}
+                  restaurantId={selectedRestId}
+                  restaurantName={data.map.restaurants.find((r) => r.id === selectedRestId)?.name}
+                  onToast={notify}
+                />
+              )}
+            </>
+          ) : (
+            <EmptyNotice
+              title="No restaurants available"
+              description="Refresh metrics or run the marketplace seed script to populate partner kitchens."
+            />
+          )}
+        </div>
+      )}
+
+      {tab === 'overview' && (<>
 
       {error && (
         <div className="mt-6 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 p-4 text-sm text-amber-900 dark:text-amber-200">
@@ -316,6 +396,7 @@ export function AdminPortal({ token }: AdminPortalProps) {
           />
         </div>
       )}
+      </>)}
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { RefreshCw, CheckCircle2, Clock, PackageCheck } from 'lucide-react';
 import { apiRequest, ApiClientError, type AuthUser } from '../lib/api.ts';
 import { formatCurrency, type OrderSummary } from '../shared/types.ts';
 import { EmptyNotice, SkeletonRows } from './UiPrimitives.tsx';
+import { MenuManager } from './MenuManager.tsx';
 
 interface RestaurantPortalProps {
   token: string;
@@ -11,6 +12,7 @@ interface RestaurantPortalProps {
 }
 
 export function RestaurantPortal({ token, user, onToast }: RestaurantPortalProps) {
+  const [tab, setTab] = useState<'orders' | 'menu'>('orders');
   const [orders, setOrders] = useState<OrderSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -91,15 +93,56 @@ export function RestaurantPortal({ token, user, onToast }: RestaurantPortalProps
             Verify payment success before accepting orders. Marking READY dispatches the nearest online rider asynchronously.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadOrders()}
-          className="inline-flex items-center gap-2 rounded-lg border border-neutral-300 dark:border-neutral-700 px-3.5 py-2 text-xs font-semibold hover:bg-neutral-50 dark:hover:bg-neutral-900"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 rounded-lg bg-neutral-100 dark:bg-neutral-800 p-1">
+            <button
+              type="button"
+              onClick={() => setTab('orders')}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                tab === 'orders'
+                  ? 'bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-400'
+              }`}
+            >
+              Orders ({orders.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('menu')}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                tab === 'menu'
+                  ? 'bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-400'
+              }`}
+            >
+              Menu Management
+            </button>
+          </div>
+          {tab === 'orders' && (
+            <button
+              type="button"
+              onClick={() => void loadOrders()}
+              className="inline-flex items-center gap-2 rounded-lg border border-neutral-300 dark:border-neutral-700 px-3.5 py-2 text-xs font-semibold hover:bg-neutral-50 dark:hover:bg-neutral-900"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+          )}
+        </div>
       </div>
+
+      {tab === 'menu' && restaurantId && (
+        <div className="mt-6">
+          <MenuManager
+            token={token}
+            restaurantId={restaurantId}
+            restaurantName={user.name}
+            onToast={onToast}
+          />
+        </div>
+      )}
+
+      {tab === 'orders' && (<>
 
       <div className="mt-6 grid grid-cols-2 lg:grid-cols-4 gap-4">
         {[
@@ -212,6 +255,7 @@ export function RestaurantPortal({ token, user, onToast }: RestaurantPortalProps
           </div>
         )}
       </div>
+      </>)}
     </div>
   );
 }

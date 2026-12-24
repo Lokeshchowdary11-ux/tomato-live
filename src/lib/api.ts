@@ -23,16 +23,34 @@ export interface ReadinessState {
   timestamp: string;
 }
 
+export interface RestaurantSummaryDTO {
+  id: string;
+  name: string;
+  cuisine: string;
+  area?: string | null;
+  city?: string;
+  rating?: number;
+  avgPrepMins: number;
+  offerText?: string | null;
+  isOpen: boolean;
+}
+
 export interface RestaurantDTO {
   id: string;
   name: string;
   cuisine: string;
   address: string;
+  area?: string | null;
+  city?: string;
   lat: number;
   lng: number;
   imageUrl: string | null;
+  rating?: number;
+  ratingCount?: number;
+  offerText?: string | null;
   isOpen: boolean;
   avgPrepMins: number;
+  menuItemCount?: number;
   menuItems: MenuItemDTO[];
 }
 
@@ -43,8 +61,42 @@ export interface MenuItemDTO {
   description: string;
   category: string;
   price: number;
+  originalPrice?: number | null;
+  offerDiscountPct?: number;
   imageUrl: string | null;
+  isVeg?: boolean;
+  rating?: number;
+  ratingCount?: number;
+  prepTimeMins?: number;
+  isBestseller?: boolean;
+  isPopular?: boolean;
+  isRecommended?: boolean;
+  tags?: string[];
   isAvailable: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+  restaurant?: RestaurantSummaryDTO;
+}
+
+export interface MenuCategoryDTO {
+  name: string;
+  count: number;
+  imageUrl: string;
+}
+
+export interface PaginationMeta {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
+export interface MenuHighlightsDTO {
+  bestsellers: MenuItemDTO[];
+  popular: MenuItemDTO[];
+  offers: MenuItemDTO[];
+  recommended: MenuItemDTO[];
 }
 
 export interface RiderOfferDetail {

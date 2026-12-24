@@ -1,7 +1,14 @@
 import { Router } from 'express';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.ts';
 import { asyncHandler, AppError } from '../../lib/errors.ts';
 import { authenticate, requireRoles, type AuthenticatedRequest } from '../../middleware/auth.ts';
+import {
+  menuItemCreateSchema,
+  menuItemsQuerySchema,
+} from '../../../src/shared/validation.ts';
+import { getCategoryImage } from '../../../src/shared/marketplace.ts';
+import { serializeMenuItem } from '../menu/menu.routes.ts';
 
 export const restaurantsRouter = Router();
 
@@ -12,10 +19,10 @@ restaurantsRouter.get(
       include: {
         menuItems: {
           where: { isAvailable: true },
-          orderBy: { category: 'asc' },
+          orderBy: [{ isBestseller: 'desc' }, { category: 'asc' }, { name: 'asc' }],
         },
       },
-      orderBy: { name: 'asc' },
+      orderBy: [{ rating: 'desc' }, { name: 'asc' }],
     });
 
     res.json({
@@ -24,23 +31,141 @@ restaurantsRouter.get(
         name: r.name,
         cuisine: r.cuisine,
         address: r.address,
+        area: r.area,
+        city: r.city,
         lat: r.lat,
         lng: r.lng,
         imageUrl: r.imageUrl,
+        rating: r.rating,
+        ratingCount: r.ratingCount,
+        offerText: r.offerText,
         isOpen: r.isOpen,
         avgPrepMins: r.avgPrepMins,
-        menuItems: r.menuItems.map((m) => ({
-          id: m.id,
-          restaurantId: m.restaurantId,
-          name: m.name,
-          description: m.description,
-          category: m.category,
-          price: Number(m.price),
-          imageUrl: m.imageUrl,
-          isAvailable: m.isAvailable,
-        })),
+        menuItemCount: r.menuItems.length,
+        menuItems: r.menuItems.map((m) => serializeMenuItem(m)),
       })),
     });
+  })
+);
+
+restaurantsRouter.get(
+  '/:id/menu',
+  asyncHandler(async (req, res) => {
+    const restaurantId = req.params.id;
+    const rest = await prisma.restaurant.findUnique({ where: { id: restaurantId } });
+    if (!rest) {
+      throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Restaurant not found');
+    }
+
+    const q = menuItemsQuerySchema.parse(req.query);
+    const where: Prisma.MenuItemWhereInput = { restaurantId };
+    if (q.availableOnly === 'true') {
+      where.isAvailable = true;
+    }
+    if (q.category && q.category !== 'All') {
+      where.category = { equals: q.category, mode: 'insensitive' };
+    }
+    if (q.veg === 'veg') where.isVeg = true;
+    if (q.veg === 'nonveg') where.isVeg = false;
+    if (q.q) {
+      where.OR = [
+        { name: { contains: q.q, mode: 'insensitive' } },
+        { description: { contains: q.q, mode: 'insensitive' } },
+        { category: { contains: q.q, mode: 'insensitive' } },
+      ];
+    }
+
+    const skip = (q.page - 1) * q.limit;
+    const [items, total] = await Promise.all([
+      prisma.menuItem.findMany({
+        where,
+        orderBy: [{ isAvailable: 'desc' }, { createdAt: 'desc' }, { name: 'asc' }],
+        skip,
+        take: q.limit,
+      }),
+      prisma.menuItem.count({ where }),
+    ]);
+
+    res.json({
+      restaurant: {
+        id: rest.id,
+        name: rest.name,
+        cuisine: rest.cuisine,
+        area: rest.area,
+        city: rest.city,
+        rating: rest.rating,
+        isOpen: rest.isOpen,
+      },
+      items: items.map((m) => serializeMenuItem(m)),
+      pagination: {
+        page: q.page,
+        limit: q.limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / q.limit)),
+        hasMore: skip + items.length < total,
+      },
+    });
+  })
+);
+
+restaurantsRouter.post(
+  '/:id/menu',
+  authenticate,
+  requireRoles('RESTAURANT', 'ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const restaurantId = req.params.id;
+    if (req.user!.role === 'RESTAURANT' && req.user!.restaurantId !== restaurantId) {
+      throw new AppError(403, 'FORBIDDEN', 'You can only add menu items to your own restaurant');
+    }
+
+    const rest = await prisma.restaurant.findUnique({ where: { id: restaurantId } });
+    if (!rest) {
+      throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Restaurant not found');
+    }
+
+    const parsed = menuItemCreateSchema.parse(req.body);
+    const created = await prisma.menuItem.create({
+      data: {
+        restaurantId,
+        name: parsed.name,
+        description: parsed.description,
+        category: parsed.category,
+        price: parsed.price,
+        originalPrice:
+          parsed.originalPrice !== undefined
+            ? parsed.originalPrice
+            : parsed.offerDiscountPct > 0
+            ? Math.round((parsed.price / (1 - parsed.offerDiscountPct / 100)) / 5) * 5
+            : null,
+        offerDiscountPct: parsed.offerDiscountPct,
+        imageUrl: parsed.imageUrl && parsed.imageUrl.length > 0 ? parsed.imageUrl : getCategoryImage(parsed.category),
+        isVeg: parsed.isVeg,
+        prepTimeMins: parsed.prepTimeMins,
+        rating: parsed.rating,
+        isBestseller: parsed.isBestseller,
+        isPopular: parsed.isPopular,
+        isRecommended: parsed.isRecommended,
+        isAvailable: parsed.isAvailable,
+        tags: parsed.tags,
+      },
+      include: {
+        restaurant: {
+          select: {
+            id: true,
+            name: true,
+            cuisine: true,
+            area: true,
+            city: true,
+            rating: true,
+            avgPrepMins: true,
+            offerText: true,
+            isOpen: true,
+          },
+        },
+      },
+    });
+
+    res.status(201).json({ item: serializeMenuItem(created) });
   })
 );
 

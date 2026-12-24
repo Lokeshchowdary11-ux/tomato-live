@@ -3,6 +3,11 @@ import bcrypt from 'bcryptjs';
 import { prisma } from '../server/lib/prisma.ts';
 import { ensureRedisConnected, getRedis, REDIS_KEYS } from '../server/lib/redis.ts';
 import { logger } from '../server/lib/logger.ts';
+import { CATEGORY_IMAGE_MAP } from '../src/shared/marketplace.ts';
+import {
+  MARKETPLACE_RESTAURANTS,
+  buildMarketplaceMenuItems,
+} from './marketplace-data.ts';
 
 export interface SeedSummary {
   restaurantsCreated: number;
@@ -244,22 +249,201 @@ export async function seedDatabase(): Promise<SeedSummary> {
     });
 
     if (redisReady) {
-      const nowMs = Date.now();
-      const pipe = redis.pipeline();
-      pipe.geoadd(REDIS_KEYS.ridersGeo, rs.lng, rs.lat, rider.id);
-      pipe.hset(REDIS_KEYS.riderMeta(rider.id), {
-        lat: String(rs.lat),
-        lng: String(rs.lng),
-        lastSeenMs: String(nowMs),
-        online: '1',
-        capacity: String(rider.capacity),
-      });
-      pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, rider.id);
-      await pipe.exec();
-      summary.redisSeeded = true;
+      try {
+        const nowMs = Date.now();
+        const pipe = redis.pipeline();
+        pipe.geoadd(REDIS_KEYS.ridersGeo, rs.lng, rs.lat, rider.id);
+        pipe.hset(REDIS_KEYS.riderMeta(rider.id), {
+          lat: String(rs.lat),
+          lng: String(rs.lng),
+          lastSeenMs: String(nowMs),
+          online: '1',
+          capacity: String(rider.capacity),
+        });
+        pipe.zadd(REDIS_KEYS.ridersLastSeen, nowMs, rider.id);
+        await pipe.exec();
+        summary.redisSeeded = true;
+      } catch {
+        // Non-fatal: PostgreSQL records remain intact when Redis is unavailable/quota-limited
+      }
     }
   }
 
+  // Non-destructive marketplace expansion (32 restaurants + 520 unique dishes)
+  const mpSummary = await seedMarketplaceDatabase(getPasswordHash);
+  summary.usersCreated += mpSummary.usersCreated;
+  summary.restaurantsCreated += mpSummary.restaurantsCreated;
+  summary.restaurantsExisting += mpSummary.restaurantsExisting;
+  summary.menuItemsCreated += mpSummary.menuItemsCreated;
+  summary.menuItemsExisting += mpSummary.menuItemsExisting;
+
   logger.info('database_seed_completed', { ...summary });
   return summary;
+}
+
+/**
+ * Idempotent, batched marketplace seed for 32 Guntur & pan-India restaurants and 520 unique food items.
+ * Never deletes or modifies existing users, restaurants, orders, payments, or menu items.
+ */
+export async function seedMarketplaceDatabase(
+  getPasswordHash?: () => Promise<string>
+): Promise<{
+  usersCreated: number;
+  restaurantsCreated: number;
+  restaurantsExisting: number;
+  menuItemsCreated: number;
+  menuItemsExisting: number;
+}> {
+  const result = {
+    usersCreated: 0,
+    restaurantsCreated: 0,
+    restaurantsExisting: 0,
+    menuItemsCreated: 0,
+    menuItemsExisting: 0,
+  };
+
+  let cachedHash: string | null = null;
+  const resolveHash = async () => {
+    if (getPasswordHash) return getPasswordHash();
+    if (!cachedHash) {
+      cachedHash = await bcrypt.hash(process.env.SEED_DEFAULT_PASSWORD || 'TomatoLive@2026', 10);
+    }
+    return cachedHash;
+  };
+
+  // Fetch all existing marketplace seed users & restaurants in 2 single queries (very fast on remote Neon)
+  const emails = MARKETPLACE_RESTAURANTS.map((r) => `kitchen.mp.${r.slug}@tomatolive.local`);
+  const existingUsers = await prisma.user.findMany({
+    where: { email: { in: emails } },
+    select: { id: true, email: true },
+  });
+  const userByEmail = new Map(existingUsers.map((u) => [u.email, u.id]));
+
+  const missingUserDefs = MARKETPLACE_RESTAURANTS.filter(
+    (r) => !userByEmail.has(`kitchen.mp.${r.slug}@tomatolive.local`)
+  );
+  if (missingUserDefs.length > 0) {
+    const hash = await resolveHash();
+    await prisma.user.createMany({
+      data: missingUserDefs.map((r) => ({
+        email: `kitchen.mp.${r.slug}@tomatolive.local`,
+        passwordHash: hash,
+        name: r.name,
+        role: UserRole.RESTAURANT,
+      })),
+      skipDuplicates: true,
+    });
+    result.usersCreated = missingUserDefs.length;
+
+    const refreshedUsers = await prisma.user.findMany({
+      where: { email: { in: emails } },
+      select: { id: true, email: true },
+    });
+    for (const u of refreshedUsers) {
+      userByEmail.set(u.email, u.id);
+    }
+  }
+
+  const allUserIds = Array.from(userByEmail.values());
+  const existingRests = await prisma.restaurant.findMany({
+    where: { userId: { in: allUserIds } },
+    select: { id: true, userId: true },
+  });
+  const restIdByUserId = new Map(existingRests.map((r) => [r.userId, r.id]));
+
+  const missingRestDefs = MARKETPLACE_RESTAURANTS.filter((r) => {
+    const uid = userByEmail.get(`kitchen.mp.${r.slug}@tomatolive.local`);
+    return uid && !restIdByUserId.has(uid);
+  });
+  result.restaurantsExisting = MARKETPLACE_RESTAURANTS.length - missingRestDefs.length;
+
+  if (missingRestDefs.length > 0) {
+    await prisma.restaurant.createMany({
+      data: missingRestDefs.map((r) => ({
+        userId: userByEmail.get(`kitchen.mp.${r.slug}@tomatolive.local`)!,
+        name: r.name,
+        cuisine: r.cuisine,
+        address: r.address,
+        area: r.area,
+        city: r.city,
+        lat: r.lat,
+        lng: r.lng,
+        avgPrepMins: r.avgPrepMins,
+        rating: r.rating,
+        ratingCount: r.ratingCount,
+        offerText: r.offerText,
+        imageUrl: CATEGORY_IMAGE_MAP[r.imageCategory],
+        isOpen: true,
+      })),
+      skipDuplicates: true,
+    });
+    result.restaurantsCreated = missingRestDefs.length;
+
+    const refreshedRests = await prisma.restaurant.findMany({
+      where: { userId: { in: allUserIds } },
+      select: { id: true, userId: true },
+    });
+    for (const r of refreshedRests) {
+      restIdByUserId.set(r.userId, r.id);
+    }
+  }
+
+  const restIdBySlug = new Map<string, string>();
+  for (const r of MARKETPLACE_RESTAURANTS) {
+    const uid = userByEmail.get(`kitchen.mp.${r.slug}@tomatolive.local`);
+    const rid = uid ? restIdByUserId.get(uid) : undefined;
+    if (rid) restIdBySlug.set(r.slug, rid);
+  }
+
+  // Deduplicate all menu items across marketplace restaurants in 1 single SELECT + batched createMany
+  const allRestIds = Array.from(restIdBySlug.values());
+  const existingMenuItems = await prisma.menuItem.findMany({
+    where: { restaurantId: { in: allRestIds } },
+    select: { restaurantId: true, name: true },
+  });
+  result.menuItemsExisting = existingMenuItems.length;
+
+  const existingKeySet = new Set(
+    existingMenuItems.map((m) => `${m.restaurantId}::${m.name.trim().toLowerCase()}`)
+  );
+
+  const seedItems = buildMarketplaceMenuItems();
+  const toInsert = seedItems
+    .map((item) => {
+      const restaurantId = restIdBySlug.get(item.restaurantSlug);
+      if (!restaurantId) return null;
+      const key = `${restaurantId}::${item.name.trim().toLowerCase()}`;
+      if (existingKeySet.has(key)) return null;
+      existingKeySet.add(key);
+      return {
+        restaurantId,
+        name: item.name,
+        description: item.description,
+        category: item.category,
+        price: item.price,
+        originalPrice: item.originalPrice,
+        offerDiscountPct: item.offerDiscountPct,
+        imageUrl: item.imageUrl,
+        isVeg: item.isVeg,
+        rating: item.rating,
+        ratingCount: item.ratingCount,
+        prepTimeMins: item.prepTimeMins,
+        isBestseller: item.isBestseller,
+        isPopular: item.isPopular,
+        isRecommended: item.isRecommended,
+        tags: item.tags,
+        isAvailable: true,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  // Batch insert in chunks of 100 for reliable PostgreSQL packet sizes & fast remote Neon writes
+  const CHUNK_SIZE = 100;
+  for (let i = 0; i < toInsert.length; i += CHUNK_SIZE) {
+    const chunk = toInsert.slice(i, i + CHUNK_SIZE);
+    await prisma.menuItem.createMany({ data: chunk });
+    result.menuItemsCreated += chunk.length;
+  }
+
+  return result;
 }

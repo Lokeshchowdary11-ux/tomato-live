@@ -13,6 +13,7 @@ import { isEmailDeliveryConfigured } from './lib/mailer.ts';
 import { openApiSpec } from './openapi.ts';
 import { authRouter } from './modules/auth/auth.routes.ts';
 import { restaurantsRouter } from './modules/restaurants/restaurants.routes.ts';
+import { menuRouter } from './modules/menu/menu.routes.ts';
 import { ordersRouter } from './modules/orders/orders.routes.ts';
 import { ridersRouter } from './modules/riders/riders.routes.ts';
 import { paymentsRouter } from './modules/payments/payments.routes.ts';
@@ -138,6 +139,7 @@ export function createApp() {
   // Mandatory API routes
   app.use('/api/auth', authRouter);
   app.use('/api/restaurants', restaurantsRouter);
+  app.use('/api/menu', menuRouter);
   app.use('/api/orders', trackingRouter);
   app.use('/api/orders', ordersRouter);
   app.use('/api/riders', ridersRouter);

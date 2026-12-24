@@ -84,6 +84,20 @@ export async function ensureDatabaseSchema(): Promise<{ ready: boolean; migrated
       migrated = true;
     }
 
+    const marketplaceColCheck = await prisma.$queryRaw<Array<{ present: boolean }>>`
+      SELECT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'MenuItem'
+          AND column_name = 'isVeg'
+      ) AS "present"
+    `;
+    if (!marketplaceColCheck[0]?.present) {
+      totalExecuted += await applyMigrationFile('0004_marketplace_expansion');
+      migrated = true;
+    }
+
     if (migrated) {
       logger.info('database_schema_bootstrapped', { statementsExecuted: totalExecuted });
     }

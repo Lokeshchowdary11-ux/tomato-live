@@ -26,6 +26,7 @@ import {
   type TrackingEventPayload,
 } from '../shared/types.ts';
 import { LiveMap, type MapPin } from './LiveMap.tsx';
+import { MarketplaceBrowser } from './MarketplaceBrowser.tsx';
 import { EmptyNotice, SkeletonRows } from './UiPrimitives.tsx';
 
 interface CustomerPortalProps {
@@ -39,7 +40,6 @@ const ORDER_STEPS = ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED'] as
 export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
   const [tab, setTab] = useState<'discover' | 'orders'>('discover');
   const [restaurants, setRestaurants] = useState<RestaurantDTO[]>([]);
-  const [selectedRestId, setSelectedRestId] = useState<string | null>(null);
   const [cart, setCart] = useState<Array<{ item: MenuItemDTO; quantity: number }>>([]);
   const [deliveryAddress, setDeliveryAddress] = useState('Pattabhipuram Park View, Flat 4B');
   const [deliveryLat, setDeliveryLat] = useState(16.3055);
@@ -80,9 +80,6 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
       const withMenus = restRes.restaurants.filter((r) => r.menuItems.length > 0);
       const visibleRestaurants = withMenus.length > 0 ? withMenus : restRes.restaurants;
       setRestaurants(visibleRestaurants);
-      if (visibleRestaurants.length > 0 && !selectedRestId) {
-        setSelectedRestId(visibleRestaurants[0].id);
-      }
       setOrders(ordersRes.orders);
       if (ordersRes.orders.length > 0 && !activeOrderId) {
         setActiveOrderId(ordersRes.orders[0].id);
@@ -93,7 +90,7 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [token, selectedRestId, activeOrderId]);
+  }, [token, activeOrderId]);
 
   useEffect(() => {
     void loadData();
@@ -183,11 +180,6 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
     };
   }, [activeOrderId, token]);
 
-  const selectedRestaurant = useMemo(
-    () => restaurants.find((r) => r.id === selectedRestId) ?? null,
-    [restaurants, selectedRestId]
-  );
-
   const activeOrder = useMemo(
     () => orders.find((o) => o.id === activeOrderId) ?? null,
     [orders, activeOrderId]
@@ -198,8 +190,24 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
     [cart]
   );
 
+  const cartQuantities = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const entry of cart) {
+      map.set(entry.item.id, entry.quantity);
+    }
+    return map;
+  }, [cart]);
+
   const addToCart = (item: MenuItemDTO) => {
     setCart((prev) => {
+      const switchedRestaurant =
+        prev.length > 0 && prev[0].item.restaurantId !== item.restaurantId;
+      if (switchedRestaurant) {
+        onToast(
+          'info',
+          `Cart switched to ${item.restaurant?.name || 'the selected restaurant'} (orders target one kitchen).`
+        );
+      }
       // Keep cart scoped to one restaurant
       const filtered = prev.filter((entry) => entry.item.restaurantId === item.restaurantId);
       const existing = filtered.find((entry) => entry.item.id === item.id);
@@ -406,71 +414,13 @@ export function CustomerPortal({ token, onToast }: CustomerPortalProps) {
 
       {tab === 'discover' && (
         <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8">
-          <div className="lg:col-span-8 space-y-6">
-            {restaurants.length === 0 ? (
-              <EmptyNotice
-                title="No restaurants found yet"
-                description="Connect PostgreSQL, run prisma migrate deploy, and execute npm run db:seed to populate partner kitchens and menus."
-              />
-            ) : (
-              <>
-                <div className="flex flex-wrap gap-2">
-                  {restaurants.map((rest) => (
-                    <button
-                      key={rest.id}
-                      type="button"
-                      onClick={() => setSelectedRestId(rest.id)}
-                      className={`rounded-lg border px-4 py-2 text-left text-sm transition-colors ${
-                        selectedRestId === rest.id
-                          ? 'border-tomato-500 bg-tomato-50 dark:bg-tomato-500/10 text-neutral-900 dark:text-white'
-                          : 'border-neutral-200 dark:border-neutral-800 text-neutral-700 dark:text-neutral-300 hover:border-neutral-300'
-                      }`}
-                    >
-                      <span className="font-semibold">{rest.name}</span>
-                      <span className="ml-2 text-xs text-neutral-500">
-                        {rest.cuisine} · {rest.avgPrepMins} min
-                      </span>
-                    </button>
-                  ))}
-                </div>
-
-                {selectedRestaurant && (
-                  <div className="divide-y divide-neutral-200 dark:divide-neutral-800 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900">
-                    <div className="p-5">
-                      <h2 className="font-display text-lg font-semibold text-neutral-900 dark:text-white">
-                        {selectedRestaurant.name}
-                      </h2>
-                      <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                        {selectedRestaurant.cuisine} · {selectedRestaurant.address} · Avg prep {selectedRestaurant.avgPrepMins} min
-                      </p>
-                    </div>
-                    {selectedRestaurant.menuItems.map((item) => (
-                      <div key={item.id} className="flex items-center justify-between gap-4 p-5">
-                        <div>
-                          <h3 className="text-sm font-semibold text-neutral-900 dark:text-white">
-                            {item.name}
-                          </h3>
-                          <p className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
-                            {item.description}
-                          </p>
-                          <p className="mt-1.5 font-mono text-sm font-semibold text-neutral-900 dark:text-neutral-100 tabular-nums">
-                            {formatCurrency(item.price)}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => addToCart(item)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 dark:border-neutral-700 px-3 py-1.5 text-xs font-semibold hover:border-tomato-500 hover:text-tomato-500 whitespace-nowrap shrink-0"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          Add
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
+          <div className="lg:col-span-8">
+            <MarketplaceBrowser
+              restaurants={restaurants}
+              cartQuantities={cartQuantities}
+              onAddToCart={addToCart}
+              onUpdateQty={updateQty}
+            />
           </div>
 
           <aside className="lg:col-span-4">

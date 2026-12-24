@@ -8,7 +8,8 @@ import { logger } from './server/lib/logger.ts';
 import { ensureDatabaseSchema } from './server/lib/bootstrapDb.ts';
 import { checkRedisHealth } from './server/lib/redis.ts';
 import { startDispatchWorkers, type StartedWorkers } from './server/modules/dispatch/dispatch.worker.ts';
-import { seedDatabase } from './prisma/seed-lib.ts';
+import { seedDatabase, seedMarketplaceDatabase } from './prisma/seed-lib.ts';
+import { prisma } from './server/lib/prisma.ts';
 
 async function bootstrap() {
   const app = createApp();
@@ -85,6 +86,19 @@ async function bootstrap() {
           await seedDatabase();
         } catch (err) {
           logger.warn('database_seed_boot_failed', {
+            error: err instanceof Error ? err.message.split('\n')[0] : String(err),
+          });
+        }
+      }
+      if (schema.ready) {
+        try {
+          const itemCount = await prisma.menuItem.count();
+          if (itemCount < 500) {
+            const mp = await seedMarketplaceDatabase();
+            logger.info('marketplace_seed_boot_completed', { ...mp, previousCount: itemCount });
+          }
+        } catch (err) {
+          logger.warn('marketplace_seed_boot_failed', {
             error: err instanceof Error ? err.message.split('\n')[0] : String(err),
           });
         }

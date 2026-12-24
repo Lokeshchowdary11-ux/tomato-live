@@ -99,3 +99,49 @@ export const evalActorsSchema = z.object({
   near: coordinatesSchema,
   rider_capacity: z.number().int().min(1).max(10).default(2),
 });
+
+const safeImageUrlSchema = z
+  .string()
+  .trim()
+  .max(500)
+  .refine(
+    (val) => val === '' || val.startsWith('/') || /^https?:\/\//i.test(val),
+    'Image URL must be a relative path or http(s) URL'
+  );
+
+export const menuItemCreateSchema = z.object({
+  name: z.string().trim().min(2).max(140),
+  description: z.string().trim().max(500).default(''),
+  category: z.string().trim().min(2).max(80),
+  price: z.number().finite().positive().max(100000),
+  originalPrice: z.number().finite().positive().max(100000).nullable().optional(),
+  offerDiscountPct: z.number().int().min(0).max(90).default(0),
+  imageUrl: safeImageUrlSchema.nullable().optional(),
+  isVeg: z.boolean().default(true),
+  prepTimeMins: z.number().int().min(1).max(180).default(20),
+  rating: z.number().finite().min(1).max(5).default(4.3),
+  isBestseller: z.boolean().default(false),
+  isPopular: z.boolean().default(false),
+  isRecommended: z.boolean().default(false),
+  isAvailable: z.boolean().default(true),
+  tags: z.array(z.string().trim().min(1).max(32)).max(12).default([]),
+});
+
+export const menuItemUpdateSchema = menuItemCreateSchema.partial();
+
+export const menuItemsQuerySchema = z.object({
+  q: z.string().trim().max(120).optional(),
+  category: z.string().trim().max(80).optional(),
+  restaurantId: z.string().trim().max(128).optional(),
+  veg: z.enum(['all', 'veg', 'nonveg']).default('all'),
+  minPrice: z.coerce.number().finite().nonnegative().max(100000).optional(),
+  maxPrice: z.coerce.number().finite().positive().max(100000).optional(),
+  section: z.enum(['all', 'bestseller', 'popular', 'offers', 'recommended']).default('all'),
+  availableOnly: z.enum(['true', 'false']).optional(),
+  sort: z
+    .enum(['recommended', 'rating', 'price_asc', 'price_desc', 'prep_time', 'newest'])
+    .default('recommended'),
+  page: z.coerce.number().int().min(1).max(10000).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(24),
+});
+
